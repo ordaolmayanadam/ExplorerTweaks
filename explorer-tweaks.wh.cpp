@@ -711,6 +711,57 @@ inline std::optional<RECT> RightBorderRect(int lastRight,
     return RECT{lastRight - 1, top, lastRight, clientHeight};
 }
 
+// Nav pane ile dosya listesi arasındaki dış DirectUI şeridinde, başlık alt
+// çizgisinin devamı olan 1 piksellik yatay parça (dış DirectUI istemci koord.).
+// navRight: nav pane CtrlNotifySink'inin sağ kenarı; fileList: dosya listesi
+// penceresi (dış istemci koord.); headerBottom: dosya listesinin kendi istemci
+// koordinatlarında başlığın alt kenarı. Arada boşluk yoksa ya da çizgi dosya
+// listesinin dışına düşerse nullopt.
+inline std::optional<RECT> HeaderGapRect(int navRight,
+                                         const RECT& fileList,
+                                         int headerBottom) {
+    if (headerBottom <= 0 || IsEmptyRectValue(fileList) ||
+        navRight >= fileList.left) {
+        return std::nullopt;
+    }
+    int y = fileList.top + headerBottom - 1;
+    if (y >= fileList.bottom) {
+        return std::nullopt;
+    }
+    return RECT{navRight, y, fileList.left, y + 1};
+}
+
+// Status bar şeridindeki küçük bir tema çiziminin (görünüm düğmeleri:
+// Ayrıntılar / Döşemeler seçim kutusu) küçültülmüş dikdörtgeni. dcRect:
+// çağrının kendi (DC) koordinatlarındaki dikdörtgen; clientRect: aynı
+// dikdörtgen dış DirectUI istemci koordinatlarında; statusTop: status bar'ın
+// üst kenarı (istemci koord.). Şeritte (top >= statusTop - 1) ve en çok 40 DIP
+// kare ise dcRect her kenardan 2 DIP içeri alınır; değilse nullopt.
+inline std::optional<RECT> StatusButtonRect(const RECT& dcRect,
+                                            const RECT& clientRect,
+                                            int statusTop,
+                                            int dpi) {
+    if (dpi <= 0) {
+        dpi = 96;
+    }
+    if (IsEmptyRectValue(dcRect) || IsEmptyRectValue(clientRect) ||
+        clientRect.top < statusTop - 1) {
+        return std::nullopt;
+    }
+    int maxSize = MulDiv(40, dpi, 96);
+    if (clientRect.right - clientRect.left > maxSize ||
+        clientRect.bottom - clientRect.top > maxSize) {
+        return std::nullopt;
+    }
+    int inset = MulDiv(2, dpi, 96);
+    RECT r{dcRect.left + inset, dcRect.top + inset, dcRect.right - inset,
+           dcRect.bottom - inset};
+    if (IsEmptyRectValue(r)) {
+        return std::nullopt;
+    }
+    return r;
+}
+
 // Dosya listesindeki sütun başlığı şeridi (istemci koordinatları): öğelerin
 // en üst/en alt kenarı ve son sütunun sağ kenarı.
 struct HeaderGeometry {
@@ -795,6 +846,71 @@ inline HeaderGeometry NextHeaderGeometry(const HeaderGeometry& stored,
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
+
+// GEÇİCİ TANI (contentBox cilası): 1 iken %TEMP%\et-polish.log dosyasına
+// (UTF-8, süreç başına en çok kDiagPolishMaxLines satır) görünüm düğmesi
+// küçültme kararları ve başlık boşluğu parçaları yazılır. Kaldırmak için: bu
+// bloğu ve DIAG_POLISH çağrılarını silin (ya da 0 yapın).
+#define ET_DIAG_POLISH 1
+
+#if ET_DIAG_POLISH
+#include <cstdarg>
+
+constexpr int kDiagPolishMaxLines = 100;
+std::atomic<int> g_diagPolishLines{0};
+
+void DiagPolish(const wchar_t* fmt, ...) {
+    if (g_diagPolishLines.fetch_add(1) >= kDiagPolishMaxLines) {
+        return;
+    }
+    wchar_t body[512];
+    va_list args;
+    va_start(args, fmt);
+    StringCchVPrintfW(body, ARRAYSIZE(body), fmt, args);
+    va_end(args);
+    wchar_t line[640];
+    StringCchPrintfW(line, ARRAYSIZE(line), L"[%llu pid=%lu tid=%lu] %s\r\n",
+                     GetTickCount64(), GetCurrentProcessId(),
+                     GetCurrentThreadId(), body);
+    char utf8[1536];
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8),
+                                    nullptr, nullptr);
+    if (bytes <= 1) {
+        return;
+    }
+    wchar_t path[MAX_PATH + 16];
+    DWORD len = GetTempPathW(MAX_PATH, path);
+    if (len == 0 || len > MAX_PATH ||
+        FAILED(StringCchCatW(path, ARRAYSIZE(path), L"et-polish.log"))) {
+        return;
+    }
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(file, utf8, static_cast<DWORD>(bytes - 1), &written, nullptr);
+    CloseHandle(file);
+}
+
+// Toplam sınırın içinde türe göre pay: görünüm düğmesi kararları (çok sayıda
+// çizim) başlık boşluğu satırlarını dışarıda bırakmasın.
+std::atomic<int> g_diagButtonLines{0};
+std::atomic<int> g_diagGapLines{0};
+constexpr int kDiagButtonMaxLines = 70;
+constexpr int kDiagGapMaxLines = 30;
+
+#define DIAG_POLISH(counter, max, ...)          \
+    do {                                        \
+        if ((counter).fetch_add(1) < (max)) {   \
+            DiagPolish(__VA_ARGS__);            \
+        }                                       \
+    } while (0)
+#else
+#define DIAG_POLISH(...) ((void)0)
+#endif
 
 // Wh_ModBeforeUninit'te true olur. Bundan sonra kancalar hiçbir şey eklemez ve
 // davranışı değiştirmez (doğrudan orijinale geçer), yeni XAML işi başlamaz.
@@ -4174,17 +4290,24 @@ void HookHeaderThemes() {
 // bir subclass WM_PAINT'i hiç görmez. Bu yüzden user32 BeginPaint/EndPaint
 // süreç genelinde kancalanır; başka pencereler için kancalar yalnızca sınıf
 // adına bakıp geçer:
-//   - BeginPaint (dosya listesi): orijinalden sonra pencere ve rcPaint bu
-//     thread'in boyama yığınına konur. DrawThemeBackground(Ex) kancaları
-//     kayıtlı "Header" tutamacıyla gelen HP_HEADERITEM çizimlerini en üstteki
-//     dosya listesi çerçevesine toplar.
+//   - BeginPaint (iki pencere): orijinalden sonra pencere ve rcPaint bu
+//     thread'in boyama yığınına konur. DrawThemeBackground(Ex) kancaları:
+//       * dosya listesi çerçevesinde kayıtlı "Header" tutamacıyla gelen
+//         HP_HEADERITEM çizimlerini başlık geometrisine toplar;
+//       * dış DirectUI çerçevesinde (açık tema) status bar şeridindeki küçük
+//         çizimleri (görünüm düğmelerinin seçim kutusu) her kenardan 2 DIP
+//         küçültür: kutu şeridin tam yüksekliğinde çizilip üst çizgiyle
+//         çakışıyor. Status bar'ın üst kenarı BeginPaint'te hesaplanır.
 //   - EndPaint (iki pencere): orijinalden sonra çizgiler GetDCEx ile (istemci
 //     koordinatlarında) üstüne çizilir:
 //       * Dış DirectUI: CtrlNotifySink çocuklarının en alt kenarında tam
 //         genişlikte yatay çizgi (status bar'ın üst kenarı). Çocuklar
 //         pencerenin altına kadar iniyorsa (status bar kapalı) çizilmez.
+//         Ayrıca nav pane ile dosya listesi arasındaki şeritte başlık alt
+//         çizgisinin devamı (dosya listesinin başlık geometrisi biliniyorsa).
 //       * Dosya listesi: son sütun başlığının sağ kenarı hizasında, başlığın
-//         altından pencerenin altına kadar dikey çizgi.
+//         altından pencerenin altına kadar dikey çizgi. Başlığın alt kenarı
+//         değişirse dış DirectUI'deki şerit yeniden boyatılır.
 // Pencere başına durum (başlık geometrisi, son çizilen çizgi) HWND anahtarlı,
 // kilitli bir haritada tutulur: boyama her pencerenin kendi UI thread'inde,
 // ayar değişikliği başka bir thread'de olur. WM_NCDESTROY görülmediği için
@@ -4201,6 +4324,9 @@ struct ContentBoxState {
     // Son çizilen çizgi; yeri değişince eski şerit yeniden boyatılır.
     bool hasDrawn = false;
     RECT drawn{};
+    // Yalnızca Outer: son çizilen başlık boşluğu parçası.
+    bool hasGap = false;
+    RECT gap{};
 };
 
 std::mutex g_contentBoxMutex;
@@ -4212,12 +4338,18 @@ std::unordered_map<HWND, ContentBoxState> g_contentBoxes;
 // listesinin kendi boyamasından toplanır.
 struct PaintFrame {
     HWND hwnd = nullptr;
-    bool fileList = false;
-    // BeginPaint'in rcPaint'i (istemci koord.). Bellek DC'sine çizilen başlık
-    // öğeleri, tamponun bu dikdörtgenin sol üst köşesinden başladığı
+    // None: yakalama yapmayan çerçeve.
+    ContentKind kind = ContentKind::None;
+    // BeginPaint'in rcPaint'i (istemci koord.). Bellek DC'sine çizilen
+    // öğeler, tamponun bu dikdörtgenin sol üst köşesinden başladığı
     // varsayımıyla istemci koordinatlarına çevrilir.
     RECT update{};
+    // Yalnızca FileList: bu boyamada çizilen başlık öğeleri.
     HeaderGeometry drawn;
+    // Yalnızca Outer (açık tema): status bar'ın üst kenarı (istemci koord.)
+    // ve pencerenin DPI'ı; nullopt ise görünüm düğmeleri küçültülmez.
+    std::optional<int> statusTop;
+    int dpi = 96;
 };
 
 constexpr int kMaxPaintDepth = 8;
@@ -4236,17 +4368,18 @@ void SyncPaintStack() {
     }
 }
 
-void PushPaint(HWND hwnd, bool fileList, const RECT& update) {
+PaintFrame& PushPaint(HWND hwnd, ContentKind kind, const RECT& update) {
     SyncPaintStack();
     if (t_paintDepth >= kMaxPaintDepth) {
         // EndPaint'i gelmeyen çerçeveler birikti; yığın sıfırlanır.
         t_paintDepth = 0;
     }
     PaintFrame& frame = t_paintStack[t_paintDepth++];
+    frame = PaintFrame{};
     frame.hwnd = hwnd;
-    frame.fileList = fileList;
+    frame.kind = kind;
     frame.update = update;
-    frame.drawn = {};
+    return frame;
 }
 
 // hwnd'nin en üstteki çerçevesini (ve üstünde kalmış eşsiz çerçeveleri)
@@ -4263,14 +4396,14 @@ bool PopPaint(HWND hwnd, PaintFrame* out) {
     return false;
 }
 
-// Bu thread'de şu an boyanan dosya listesinin çerçevesi, yoksa nullptr.
-PaintFrame* CurrentFileListPaint() {
+// Bu thread'de en üstteki boyama çerçevesi kind türündense o, yoksa nullptr.
+PaintFrame* CurrentPaint(ContentKind kind) {
     if (t_paintDepth <= 0 ||
         t_paintGeneration != g_paintGeneration.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     PaintFrame* frame = &t_paintStack[t_paintDepth - 1];
-    return frame->fileList ? frame : nullptr;
+    return frame->kind == kind ? frame : nullptr;
 }
 
 ContentKind ContentKindOf(HWND hwnd) {
@@ -4310,11 +4443,20 @@ ContentBoxState& ContentBoxStateLocked(HWND hwnd, ContentKind kind) {
     return state;
 }
 
-// Dış DirectUI'nin görünür CtrlNotifySink çocuklarının dikdörtgenleri
-// (istemci koord.). Hiçbiri SHELLDLL_DefView taşımıyorsa (dosya listesi olmayan
-// bir DirectUI görünümü) boş döner.
-std::vector<RECT> StatusChildRects(HWND outer) {
-    std::vector<RECT> rects;
+// Dış DirectUI'nin görünür CtrlNotifySink çocukları (istemci koord.).
+struct OuterLayout {
+    std::vector<RECT> childRects;
+    // NamespaceTreeControl taşıyan (nav pane) çocuğun sağ kenarı.
+    std::optional<int> navRight;
+    // SHELLDLL_DefView > DirectUIHWND (dosya listesi) ve istemci alanı.
+    HWND fileList = nullptr;
+    RECT fileListRect{};
+};
+
+// Hiçbir çocuk SHELLDLL_DefView taşımıyorsa (dosya listesi olmayan bir
+// DirectUI görünümü) boş döner.
+OuterLayout ReadOuterLayout(HWND outer) {
+    OuterLayout layout;
     bool hasDefView = false;
     for (HWND child = GetWindow(outer, GW_CHILD); child;
          child = GetWindow(child, GW_HWNDNEXT)) {
@@ -4326,15 +4468,49 @@ std::vector<RECT> StatusChildRects(HWND outer) {
             continue;
         }
         MapWindowPoints(HWND_DESKTOP, outer, reinterpret_cast<POINT*>(&r), 2);
-        rects.push_back(r);
-        if (FindWindowExW(child, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        layout.childRects.push_back(r);
+        if (HWND defView =
+                FindWindowExW(child, nullptr, L"SHELLDLL_DefView", nullptr)) {
             hasDefView = true;
+            HWND list = FindWindowExW(defView, nullptr, L"DirectUIHWND", nullptr);
+            RECT lr;
+            if (!layout.fileList && list && IsWindowVisible(list) &&
+                GetClientRect(list, &lr)) {
+                MapWindowPoints(list, outer, reinterpret_cast<POINT*>(&lr), 2);
+                layout.fileList = list;
+                layout.fileListRect = lr;
+            }
+        } else if (!layout.navRight &&
+                   FindWindowExW(child, nullptr, L"NamespaceTreeControl",
+                                 nullptr)) {
+            layout.navRight = r.right;
         }
     }
     if (!hasDefView) {
-        rects.clear();
+        layout = OuterLayout{};
     }
-    return rects;
+    return layout;
+}
+
+// Dosya listesinin başlığı değişince (ilk kez bulundu, kayboldu, yüksekliği
+// değişti) dış DirectUI'de nav pane ile dosya listesi arasındaki şerit yeniden
+// boyatılır; EndPaint'te başlık boşluğu parçası yeni yerinde çizilir.
+void InvalidateHeaderGap(HWND fileList) {
+    HWND defView = GetAncestor(fileList, GA_PARENT);
+    HWND sink = defView ? GetAncestor(defView, GA_PARENT) : nullptr;
+    HWND outer = sink ? GetAncestor(sink, GA_PARENT) : nullptr;
+    if (!HasClassName(sink, L"CtrlNotifySink") ||
+        ContentKindOf(outer) != ContentKind::Outer) {
+        return;
+    }
+    OuterLayout layout = ReadOuterLayout(outer);
+    if (!layout.navRight || layout.fileList != fileList ||
+        *layout.navRight >= layout.fileListRect.left) {
+        return;
+    }
+    RECT strip{*layout.navRight, layout.fileListRect.top,
+               layout.fileListRect.left, layout.fileListRect.bottom};
+    InvalidateRect(outer, &strip, FALSE);
 }
 
 // EndPaint'ten sonra (pencerenin thread'inde): dosya listesinin başlık
@@ -4348,25 +4524,43 @@ void DrawContentBox(HWND hwnd, ContentKind kind, const PaintFrame* frame) {
         return;
     }
     bool light = IsLightTheme();
-    std::vector<RECT> childRects;
+    OuterLayout layout;
     if (light && kind == ContentKind::Outer) {
-        childRects = StatusChildRects(hwnd);
+        layout = ReadOuterLayout(hwnd);
     }
 
     std::optional<RECT> line;
+    std::optional<RECT> gap;
     std::optional<RECT> stale;
+    std::optional<RECT> staleGap;
+    bool headerChanged = false;
     HeaderGeometry header;
     {
         std::lock_guard<std::mutex> lock(g_contentBoxMutex);
         ContentBoxState& state = ContentBoxStateLocked(hwnd, kind);
         if (kind == ContentKind::FileList && frame) {
-            state.header =
+            HeaderGeometry next =
                 NextHeaderGeometry(state.header, frame->drawn, frame->update);
+            headerChanged =
+                next.valid != state.header.valid ||
+                (next.valid && next.bottom != state.header.bottom);
+            state.header = next;
         }
         header = state.header;
         if (light) {
             if (kind == ContentKind::Outer) {
-                line = StatusBorderRect(childRects, client.right, client.bottom);
+                line = StatusBorderRect(layout.childRects, client.right,
+                                        client.bottom);
+                if (layout.navRight && layout.fileList) {
+                    auto it = g_contentBoxes.find(layout.fileList);
+                    if (it != g_contentBoxes.end() &&
+                        it->second.kind == ContentKind::FileList &&
+                        it->second.header.valid) {
+                        gap = HeaderGapRect(*layout.navRight,
+                                            layout.fileListRect,
+                                            it->second.header.bottom);
+                    }
+                }
             } else if (header.valid) {
                 line = RightBorderRect(header.right, header.bottom,
                                        client.right, client.bottom);
@@ -4377,20 +4571,44 @@ void DrawContentBox(HWND hwnd, ContentKind kind, const PaintFrame* frame) {
         }
         state.hasDrawn = line.has_value();
         state.drawn = line ? *line : RECT{};
+        if (state.hasGap && (!gap || !EqualRect(&state.gap, &*gap))) {
+            staleGap = state.gap;
+        }
+        state.hasGap = gap.has_value();
+        state.gap = gap ? *gap : RECT{};
     }
 
-    if (line) {
+    if (line || gap) {
         if (HDC dc = GetDCEx(hwnd, nullptr,
                              DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN)) {
             if (HBRUSH brush = CreateSolidBrush(kContentBoxColor)) {
-                FillRect(dc, &*line, brush);
+                if (line) {
+                    FillRect(dc, &*line, brush);
+                }
+                if (gap) {
+                    FillRect(dc, &*gap, brush);
+                }
                 DeleteObject(brush);
             }
             ReleaseDC(hwnd, dc);
         }
     }
+    if (gap) {
+        DIAG_POLISH(g_diagGapLines, kDiagGapMaxLines, L"gap outer=%p list=%p seg=(%ld,%ld,%ld,%ld) navRight=%d "
+                    L"list=(%ld,%ld,%ld,%ld)",
+                    hwnd, layout.fileList, gap->left, gap->top, gap->right,
+                    gap->bottom, *layout.navRight, layout.fileListRect.left,
+                    layout.fileListRect.top, layout.fileListRect.right,
+                    layout.fileListRect.bottom);
+    }
     if (stale) {
         InvalidateRect(hwnd, &*stale, FALSE);
+    }
+    if (staleGap) {
+        InvalidateRect(hwnd, &*staleGap, FALSE);
+    }
+    if (headerChanged && light) {
+        InvalidateHeaderGap(hwnd);
     }
 }
 
@@ -4401,33 +4619,81 @@ void DrawContentBox(HWND hwnd, ContentKind kind, const PaintFrame* frame) {
 // başka bir pencereninse o pencereden eşlenir; bellek DC'siyse (DirectUI
 // tamponu) tamponun BeginPaint'in rcPaint'inin sol üst köşesinden başladığı
 // varsayılır.
+// DC'nin mantıksal koordinatlarındaki rect'i boyanan pencerenin (paint)
+// istemci koordinatlarına çevirir (yukarıdaki varsayımlarla).
+bool DcRectToClient(HDC hdc,
+                    const RECT& rect,
+                    const PaintFrame& paint,
+                    RECT* out) {
+    POINT pts[2] = {{rect.left, rect.top}, {rect.right, rect.bottom}};
+    if (!LPtoDP(hdc, pts, 2)) {
+        return false;
+    }
+    HWND dcWindow = WindowFromDC(hdc);
+    if (dcWindow == paint.hwnd) {
+        // İstemci koordinatları zaten.
+    } else if (dcWindow) {
+        MapWindowPoints(dcWindow, paint.hwnd, pts, 2);
+    } else {
+        for (POINT& pt : pts) {
+            pt.x += paint.update.left;
+            pt.y += paint.update.top;
+        }
+    }
+    *out = {std::min(pts[0].x, pts[1].x), std::min(pts[0].y, pts[1].y),
+            std::max(pts[0].x, pts[1].x), std::max(pts[0].y, pts[1].y)};
+    return true;
+}
+
 void CaptureHeaderItem(HTHEME theme, HDC hdc, int partId, const RECT* rect) {
     if (partId != kHpHeaderItem || !hdc || !rect || g_unloading.load()) {
         return;
     }
-    PaintFrame* paint = CurrentFileListPaint();
+    PaintFrame* paint = CurrentPaint(ContentKind::FileList);
     if (!paint || !IsHeaderTheme(theme) || !GetConfig()->settings.contentBox) {
         return;
     }
-    POINT pts[2] = {{rect->left, rect->top}, {rect->right, rect->bottom}};
-    if (!LPtoDP(hdc, pts, 2)) {
-        return;
+    RECT client;
+    if (DcRectToClient(hdc, *rect, *paint, &client)) {
+        AccumulateHeaderItem(paint->drawn, client);
     }
-    POINT origin{paint->update.left, paint->update.top};
-    HWND dcWindow = WindowFromDC(hdc);
-    if (dcWindow == paint->hwnd) {
-        // İstemci koordinatları zaten.
-    } else if (dcWindow) {
-        MapWindowPoints(dcWindow, paint->hwnd, pts, 2);
-    } else {
-        for (POINT& pt : pts) {
-            pt.x += origin.x;
-            pt.y += origin.y;
-        }
+}
+
+// Dış DirectUI boyanırken status bar şeridindeki küçük tema çizimlerinin
+// (görünüm düğmelerinin seçim kutusu) dikdörtgenini küçültür: kutu şeridin tam
+// yüksekliğinde çizilir ve üst kenarı status bar çizgisiyle çakışır. Sınıf ya
+// da parça filtrelenmez. Değişmeyecekse rect'in kendisi, küçültülecekse
+// storage'a yazılan dikdörtgen döner (DC koordinatlarında).
+const RECT* StatusButtonDrawRect(HDC hdc,
+                                 int partId,
+                                 int stateId,
+                                 const RECT* rect,
+                                 RECT* storage) {
+    if (!hdc || !rect || t_paintDepth <= 0) {
+        return rect;
     }
-    RECT client{std::min(pts[0].x, pts[1].x), std::min(pts[0].y, pts[1].y),
-                std::max(pts[0].x, pts[1].x), std::max(pts[0].y, pts[1].y)};
-    AccumulateHeaderItem(paint->drawn, client);
+    PaintFrame* paint = CurrentPaint(ContentKind::Outer);
+    if (!paint || !paint->statusTop || g_unloading.load() ||
+        !GetConfig()->settings.contentBox) {
+        return rect;
+    }
+    RECT client;
+    if (!DcRectToClient(hdc, *rect, *paint, &client)) {
+        return rect;
+    }
+    std::optional<RECT> shrunk =
+        StatusButtonRect(*rect, client, *paint->statusTop, paint->dpi);
+    DIAG_POLISH(g_diagButtonLines, kDiagButtonMaxLines, L"button outer=%p part=%d state=%d dc=(%ld,%ld,%ld,%ld) "
+                L"client=(%ld,%ld,%ld,%ld) statusTop=%d dpi=%d deflated=%d",
+                paint->hwnd, partId, stateId, rect->left, rect->top,
+                rect->right, rect->bottom, client.left, client.top,
+                client.right, client.bottom, *paint->statusTop, paint->dpi,
+                shrunk ? 1 : 0);
+    if (!shrunk) {
+        return rect;
+    }
+    *storage = *shrunk;
+    return storage;
 }
 
 using BeginPaint_t = decltype(&BeginPaint);
@@ -4439,17 +4705,32 @@ HDC WINAPI BeginPaint_Hook(HWND hwnd, LPPAINTSTRUCT ps) {
         return hdc;
     }
     ContentKind kind = ContentKindOf(hwnd);
-    if (kind == ContentKind::FileList) {
-        if (GetConfig()->settings.contentBox) {
-            PushPaint(hwnd, true, ps->rcPaint);
+    if (kind != ContentKind::None && GetConfig()->settings.contentBox) {
+        // Status bar'ın üst kenarı çerçeve eklenmeden hesaplanır (yığına
+        // dokunmayan çağrılar).
+        std::optional<int> statusTop;
+        int dpi = 96;
+        if (kind == ContentKind::Outer && IsLightTheme()) {
+            RECT client;
+            if (GetClientRect(hwnd, &client)) {
+                statusTop =
+                    StatusTopY(ReadOuterLayout(hwnd).childRects, client.bottom);
+            }
+            dpi = static_cast<int>(GetDpiForWindow(hwnd));
         }
+        PaintFrame& frame = PushPaint(hwnd, kind, ps->rcPaint);
+        frame.statusTop = statusTop;
+        frame.dpi = dpi > 0 ? dpi : 96;
+        return hdc;
+    }
+    if (kind == ContentKind::FileList) {
         return hdc;
     }
     // Bir boyamanın içinde başka bir pencere boyanıyor: yakalama yapmayan bir
     // çerçeve eklenir (EndPaint'te çıkarılır).
     SyncPaintStack();
     if (t_paintDepth > 0) {
-        PushPaint(hwnd, false, ps->rcPaint);
+        PushPaint(hwnd, ContentKind::None, ps->rcPaint);
     }
     return hdc;
 }
@@ -4464,15 +4745,17 @@ BOOL WINAPI EndPaint_Hook(HWND hwnd, const PAINTSTRUCT* ps) {
     }
     PaintFrame frame;
     bool hasFrame = t_paintDepth > 0 && PopPaint(hwnd, &frame);
-    ContentKind kind = hasFrame && frame.fileList ? ContentKind::FileList
-                                                  : ContentKindOf(hwnd);
+    ContentKind kind = hasFrame && frame.kind != ContentKind::None
+                           ? frame.kind
+                           : ContentKindOf(hwnd);
     if (kind == ContentKind::None) {
         return result;
     }
     if (!GetConfig()->settings.contentBox) {
         return result;
     }
-    DrawContentBox(hwnd, kind, hasFrame && frame.fileList ? &frame : nullptr);
+    bool fileListFrame = hasFrame && frame.kind == ContentKind::FileList;
+    DrawContentBox(hwnd, kind, fileListFrame ? &frame : nullptr);
     return result;
 }
 
@@ -4500,6 +4783,7 @@ void InvalidateContentBoxes() {
         for (auto& [hwnd, state] : g_contentBoxes) {
             windows.push_back(hwnd);
             state.hasDrawn = false;
+            state.hasGap = false;
         }
     }
     for (HWND hwnd : windows) {
@@ -4517,6 +4801,8 @@ HRESULT WINAPI DrawThemeBackground_Hook(HTHEME theme,
                                         int stateId,
                                         LPCRECT rect,
                                         LPCRECT clipRect) {
+    RECT shrunk;
+    rect = StatusButtonDrawRect(hdc, partId, stateId, rect, &shrunk);
     if (DrawSoftSelection(hdc, partId, stateId, rect, clipRect)) {
         return S_OK;
     }
@@ -4542,6 +4828,8 @@ HRESULT WINAPI DrawThemeBackgroundEx_Hook(HTHEME theme,
     if (options && (options->dwFlags & DTBG_CLIPRECT)) {
         clipRect = &options->rcClip;
     }
+    RECT shrunk;
+    rect = StatusButtonDrawRect(hdc, partId, stateId, rect, &shrunk);
     if (DrawSoftSelection(hdc, partId, stateId, rect, clipRect)) {
         return S_OK;
     }

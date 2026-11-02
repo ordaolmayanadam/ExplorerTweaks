@@ -527,6 +527,59 @@ static void test_right_border_rect() {
     CHECK(r && RectIs(*r, 1199, 0, 1200, 1064));
 }
 
+static void test_header_gap_rect() {
+    // 200%: nav pane 0..592, dosya listesi 600..2252, başlık alt kenarı 52.
+    auto r = HeaderGapRect(592, {600, 0, 2252, 1064}, 52);
+    CHECK(r && r->left == 592 && r->right == 600 && r->top == 51 &&
+          r->bottom == 52);
+    // Dosya listesi aşağıda başlıyor.
+    r = HeaderGapRect(592, {600, 10, 2252, 1064}, 52);
+    CHECK(r && r->top == 61 && r->bottom == 62);
+    // Boşluk yok / çakışma.
+    CHECK(!HeaderGapRect(600, {600, 0, 2252, 1064}, 52));
+    CHECK(!HeaderGapRect(610, {600, 0, 2252, 1064}, 52));
+    // Başlık yok ya da pencerenin dışında.
+    CHECK(!HeaderGapRect(592, {600, 0, 2252, 1064}, 0));
+    CHECK(!HeaderGapRect(592, {600, 0, 2252, 40}, 52));
+    CHECK(!HeaderGapRect(592, {600, 0, 600, 1064}, 52));
+}
+
+static void test_status_button_rect() {
+    // 200%: status bar 1064'te başlıyor; 40x50 kutu, DC = istemci.
+    RECT box{2100, 1064, 2150, 1114};
+    auto r = StatusButtonRect(box, box, 1064, 192);
+    CHECK(r && r->left == 2104 && r->top == 1068 && r->right == 2146 &&
+          r->bottom == 1110);
+    // Bellek DC'si: DC koordinatları küçültülür, istemci dikdörtgeni karar
+    // için kullanılır.
+    RECT dc{20, 0, 70, 50};
+    r = StatusButtonRect(dc, box, 1064, 192);
+    CHECK(r && r->left == 24 && r->top == 4 && r->right == 66 &&
+          r->bottom == 46);
+    // Şeridin 1 piksel üstü kabul, daha yukarısı değil.
+    RECT up1{2100, 1063, 2150, 1113};
+    CHECK(StatusButtonRect(up1, up1, 1064, 192));
+    RECT up2{2100, 1062, 2150, 1112};
+    CHECK(!StatusButtonRect(up2, up2, 1064, 192));
+    // Büyük: 80 sınırı (40 DIP @200%) aşılıyor.
+    RECT wide{1000, 1064, 1081, 1114};
+    CHECK(!StatusButtonRect(wide, wide, 1064, 192));
+    RECT tall{2100, 1064, 2150, 1145};
+    CHECK(!StatusButtonRect(tall, tall, 1064, 192));
+    RECT edge{1000, 1064, 1080, 1144};
+    CHECK(StatusButtonRect(edge, edge, 1064, 192));
+    // 100%: sınır 40, girinti 2.
+    RECT small{500, 300, 524, 324};
+    r = StatusButtonRect(small, small, 300, 96);
+    CHECK(r && r->left == 502 && r->top == 302 && r->right == 522 &&
+          r->bottom == 322);
+    // Boş ya da küçültülünce boşalan.
+    RECT empty{10, 1064, 10, 1080};
+    CHECK(!StatusButtonRect(empty, empty, 1064, 192));
+    RECT tiny{10, 1064, 18, 1072};
+    CHECK(!StatusButtonRect(tiny, tiny, 1064, 192));
+}
+
 static void test_header_geometry_accumulate() {
     HeaderGeometry g;
     CHECK(!g.valid);
@@ -583,6 +636,8 @@ int main() {
     test_status_top_y();
     test_status_border_rect();
     test_right_border_rect();
+    test_header_gap_rect();
+    test_status_button_rect();
     test_header_geometry_accumulate();
     test_next_header_geometry();
     test_divider_color_override();
