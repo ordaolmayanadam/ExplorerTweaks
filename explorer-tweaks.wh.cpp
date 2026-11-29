@@ -847,71 +847,6 @@ inline HeaderGeometry NextHeaderGeometry(const HeaderGeometry& stored,
 #include <unordered_map>
 #include <unordered_set>
 
-// GEÇİCİ TANI (contentBox cilası): 1 iken %TEMP%\et-polish.log dosyasına
-// (UTF-8, süreç başına en çok kDiagPolishMaxLines satır) görünüm düğmesi
-// küçültme kararları ve başlık boşluğu parçaları yazılır. Kaldırmak için: bu
-// bloğu ve DIAG_POLISH çağrılarını silin (ya da 0 yapın).
-#define ET_DIAG_POLISH 1
-
-#if ET_DIAG_POLISH
-#include <cstdarg>
-
-constexpr int kDiagPolishMaxLines = 100;
-std::atomic<int> g_diagPolishLines{0};
-
-void DiagPolish(const wchar_t* fmt, ...) {
-    if (g_diagPolishLines.fetch_add(1) >= kDiagPolishMaxLines) {
-        return;
-    }
-    wchar_t body[512];
-    va_list args;
-    va_start(args, fmt);
-    StringCchVPrintfW(body, ARRAYSIZE(body), fmt, args);
-    va_end(args);
-    wchar_t line[640];
-    StringCchPrintfW(line, ARRAYSIZE(line), L"[%llu pid=%lu tid=%lu] %s\r\n",
-                     GetTickCount64(), GetCurrentProcessId(),
-                     GetCurrentThreadId(), body);
-    char utf8[1536];
-    int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8),
-                                    nullptr, nullptr);
-    if (bytes <= 1) {
-        return;
-    }
-    wchar_t path[MAX_PATH + 16];
-    DWORD len = GetTempPathW(MAX_PATH, path);
-    if (len == 0 || len > MAX_PATH ||
-        FAILED(StringCchCatW(path, ARRAYSIZE(path), L"et-polish.log"))) {
-        return;
-    }
-    HANDLE file = CreateFileW(path, FILE_APPEND_DATA,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    DWORD written = 0;
-    WriteFile(file, utf8, static_cast<DWORD>(bytes - 1), &written, nullptr);
-    CloseHandle(file);
-}
-
-// Toplam sınırın içinde türe göre pay: görünüm düğmesi kararları (çok sayıda
-// çizim) başlık boşluğu satırlarını dışarıda bırakmasın.
-std::atomic<int> g_diagButtonLines{0};
-std::atomic<int> g_diagGapLines{0};
-constexpr int kDiagButtonMaxLines = 70;
-constexpr int kDiagGapMaxLines = 30;
-
-#define DIAG_POLISH(counter, max, ...)          \
-    do {                                        \
-        if ((counter).fetch_add(1) < (max)) {   \
-            DiagPolish(__VA_ARGS__);            \
-        }                                       \
-    } while (0)
-#else
-#define DIAG_POLISH(...) ((void)0)
-#endif
-
 // Wh_ModBeforeUninit'te true olur. Bundan sonra kancalar hiçbir şey eklemez ve
 // davranışı değiştirmez (doğrudan orijinale geçer), yeni XAML işi başlamaz.
 std::atomic<bool> g_unloading{false};
@@ -4593,14 +4528,6 @@ void DrawContentBox(HWND hwnd, ContentKind kind, const PaintFrame* frame) {
             ReleaseDC(hwnd, dc);
         }
     }
-    if (gap) {
-        DIAG_POLISH(g_diagGapLines, kDiagGapMaxLines, L"gap outer=%p list=%p seg=(%ld,%ld,%ld,%ld) navRight=%d "
-                    L"list=(%ld,%ld,%ld,%ld)",
-                    hwnd, layout.fileList, gap->left, gap->top, gap->right,
-                    gap->bottom, *layout.navRight, layout.fileListRect.left,
-                    layout.fileListRect.top, layout.fileListRect.right,
-                    layout.fileListRect.bottom);
-    }
     if (stale) {
         InvalidateRect(hwnd, &*stale, FALSE);
     }
@@ -4665,8 +4592,6 @@ void CaptureHeaderItem(HTHEME theme, HDC hdc, int partId, const RECT* rect) {
 // da parça filtrelenmez. Değişmeyecekse rect'in kendisi, küçültülecekse
 // storage'a yazılan dikdörtgen döner (DC koordinatlarında).
 const RECT* StatusButtonDrawRect(HDC hdc,
-                                 int partId,
-                                 int stateId,
                                  const RECT* rect,
                                  RECT* storage) {
     if (!hdc || !rect || t_paintDepth <= 0) {
@@ -4683,12 +4608,6 @@ const RECT* StatusButtonDrawRect(HDC hdc,
     }
     std::optional<RECT> shrunk =
         StatusButtonRect(*rect, client, *paint->statusTop, paint->dpi);
-    DIAG_POLISH(g_diagButtonLines, kDiagButtonMaxLines, L"button outer=%p part=%d state=%d dc=(%ld,%ld,%ld,%ld) "
-                L"client=(%ld,%ld,%ld,%ld) statusTop=%d dpi=%d deflated=%d",
-                paint->hwnd, partId, stateId, rect->left, rect->top,
-                rect->right, rect->bottom, client.left, client.top,
-                client.right, client.bottom, *paint->statusTop, paint->dpi,
-                shrunk ? 1 : 0);
     if (!shrunk) {
         return rect;
     }
@@ -4802,7 +4721,7 @@ HRESULT WINAPI DrawThemeBackground_Hook(HTHEME theme,
                                         LPCRECT rect,
                                         LPCRECT clipRect) {
     RECT shrunk;
-    rect = StatusButtonDrawRect(hdc, partId, stateId, rect, &shrunk);
+    rect = StatusButtonDrawRect(hdc, rect, &shrunk);
     if (DrawSoftSelection(hdc, partId, stateId, rect, clipRect)) {
         return S_OK;
     }
@@ -4829,7 +4748,7 @@ HRESULT WINAPI DrawThemeBackgroundEx_Hook(HTHEME theme,
         clipRect = &options->rcClip;
     }
     RECT shrunk;
-    rect = StatusButtonDrawRect(hdc, partId, stateId, rect, &shrunk);
+    rect = StatusButtonDrawRect(hdc, rect, &shrunk);
     if (DrawSoftSelection(hdc, partId, stateId, rect, clipRect)) {
         return S_OK;
     }
