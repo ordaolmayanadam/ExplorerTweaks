@@ -1,7 +1,7 @@
 # Explorer Tweaks — Windhawk Mod Tasarımı
 
 Tarih: 2026-11-01
-Durum: Taslak (kullanıcı incelemesinde)
+Durum: 1.0.0 için geçerli, tarihsel kayıt. 2.0.0 (2026-12-27) kapsamı daralttı: tab ve öğe gizleme, sıralama ve yeniden adlandırma kaldırıldı; toolbar XAML Diagnostics olmadan gizleniyor (o yöntem pencere başına ~9 MB bellek sızdırıyordu); pin ikonları ve görsel düzeltmeler kaldı. Güncel kapsam için README.md dosyasına bakın.
 
 ## 1. Amaç
 
