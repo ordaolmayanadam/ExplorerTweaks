@@ -7,7 +7,7 @@
 // @license         GPL-3.0
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -lgdi32 -lole32 -loleaut32 -lshlwapi -lruntimeobject
+// @compilerOptions -lcomctl32 -lgdi32 -lole32 -loleaut32 -lshlwapi -lruntimeobject -ldwmapi
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -343,6 +343,29 @@ inline TopItem FirstVisibleAfterSort(const std::vector<int>& order,
 // kaydırdıysa (scrolled) ya da ilk görünür öğe yoksa dokunulmaz.
 inline bool NeedsViewFix(bool scrolled, bool hasTop, bool topIsAnchor) {
     return !scrolled && hasTop && !topIsAnchor;
+}
+
+// ----- XAML island yüksekliği -----
+
+// Island yüksekliği toolbar'sız değere ölçeklensin mi? Toolbar gerçekten
+// gizlendiyse (collapsed) ya da gizlenmesi bekleniyorsa (expected: XAML henüz
+// kurulmadı ve başarısız da olmadı). Beklenti baştan hesaba katılmazsa pencere
+// yüksek açılıp görünürken küçülür; DWM cam bölgesi eski yükseklikte kalır ve o
+// şeritteki GDI yazıları şeffaf (silik) çizilir.
+inline bool ShouldScaleIsland(bool hideCommandBar, bool collapsed,
+                              bool expected) {
+    return hideCommandBar && (collapsed || expected);
+}
+
+// Pencerenin üstündeki DWM cam bölgesinin yüksekliği: island'ın alt kenarı
+// (istemci koord.). Island henüz boşsa ya da istemci alanının yarısından
+// fazlasını kaplıyorsa (ön yüklenmiş, gösterilmemiş pencere) nullopt.
+inline std::optional<int> GlassTop(const RECT& island, int clientHeight) {
+    if (island.bottom <= island.top || island.bottom <= 0 ||
+        island.bottom > clientHeight / 2) {
+        return std::nullopt;
+    }
+    return island.bottom;
 }
 
 // ----- Gizleme: yedek listesi ve yedek değeri -----
@@ -815,6 +838,7 @@ inline HeaderGeometry NextHeaderGeometry(const HeaderGeometry& stored,
 #ifndef ET_LOGIC_ONLY
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <ocidl.h>
 #include <uxtheme.h>
 #include <shlobj.h>
@@ -1576,6 +1600,11 @@ struct TreeState {
     // ResortTree bu ağaçta gerçekten TVM_SORTCHILDRENCB gönderdi. Bundan sonra
     // CNscTree'nin ağaç işlemleri görünümü bayatlatabilir; bkz. FixTreeView.
     bool reordered = false;
+    // Kök çocukları değişti, henüz yeniden sıralanmadı / görünüm denetlenmedi.
+    // Zamanlayıcılar (WM_TIMER) WM_PAINT'ten sonra işlenir; beklenirse ağaç
+    // önce Windows'un sırasıyla çizilip sonra zıplar. Bkz. FlushBeforePaint.
+    bool resortPending = false;
+    bool viewFixPending = false;
     // FixTreeView'in bu ağaç için uygulandığı günlüğe yazıldı mı (bir kez).
     bool viewFixLogged = false;
 };
@@ -1653,6 +1682,9 @@ bool IsRootChild(HWND tree, HTREEITEM item) {
 void ArmResort(HWND tree) {
     // Aynı kimlikle SetTimer zamanlayıcıyı yeniden başlatır (debounce).
     SetTimer(tree, kTreeId, kResortDelayMs, nullptr);
+    if (TreeState* state = GetTreeState(tree)) {
+        state->resortPending = true;
+    }
 }
 
 using TargetMap = std::unordered_map<LPARAM, int>;
@@ -1679,8 +1711,9 @@ struct SortingGuard {
 // Kendi işlemlerimiz (g_sorting) ve mod kaldırılırken kurulmaz; aksi halde
 // onarımın kendi TVM_SELECTITEM / WM_SETREDRAW çağrıları sonsuza dek
 // yeniden kurardı.
-void ArmViewFix(HWND tree, const TreeState* state) {
+void ArmViewFix(HWND tree, TreeState* state) {
     if (state && state->reordered && !g_sorting && !g_unloading.load()) {
+        state->viewFixPending = true;
         SetTimer(tree, kViewFixTimerId, kViewFixDelayMs, nullptr);
     }
 }
@@ -1758,11 +1791,14 @@ void FixTreeView(HWND tree) {
 void ResortTree(HWND tree) {
     SortingGuard guard;
 
+    TreeState* state = GetTreeState(tree);
+    if (state) {
+        state->resortPending = false;
+    }
     HTREEITEM root = GetRootItem(tree);
     if (!root) {
         return;
     }
-    TreeState* state = GetTreeState(tree);
 
     std::vector<NavEntry> entries;
     std::vector<LPARAM> params;
@@ -1876,7 +1912,26 @@ void ResortTree(HWND tree) {
     // ResortTree g_sorting altında çalıştığı için sıralama mesajı zamanlayıcıyı
     // kurmadı; ilk onarım denetimi burada kurulur.
     if (state && !g_unloading.load()) {
+        state->viewFixPending = true;
         SetTimer(tree, kViewFixTimerId, kViewFixDelayMs, nullptr);
+    }
+}
+
+// Bekleyen sıralamayı ve görünüm onarımını WM_PAINT işlenmeden hemen önce
+// uygular; böylece ağaç hiçbir zaman sıralanmamış çizilmez. Yalnızca bir
+// değişiklikten sonraki ilk boyamada iş yapar. Zamanlayıcılar durdurulmaz:
+// işlemler durulunca son denetimi (ve CLSID yeniden denemesini) onlar yapar;
+// sıra zaten doğruysa hiçbir şey değiştirmezler.
+void FlushBeforePaint(HWND tree, TreeState* state) {
+    if (!state || g_sorting || g_unloading.load()) {
+        return;
+    }
+    if (state->resortPending) {
+        ResortTree(tree);
+    }
+    if (state->viewFixPending) {
+        state->viewFixPending = false;
+        FixTreeView(tree);
     }
 }
 
@@ -2352,6 +2407,9 @@ LRESULT CALLBACK TreeSubclassProc(HWND hwnd,
         // Vurgu kancası yalnızca bu çağrılar sürerken müdahale eder.
         case WM_PAINT:
         case WM_PRINTCLIENT: {
+            if (msg == WM_PAINT) {
+                FlushBeforePaint(hwnd, state);
+            }
             PaintingTreeScope paintScope(hwnd);
             return DefSubclassProc(hwnd, msg, wParam, lParam);
         }
@@ -2513,9 +2571,9 @@ void ForEachNavTree(void (*fn)(HWND)) {
 //   şeridi olarak kalır. Boşalan TabView'ın Auto satırı küçülüp adres satırını
 //   caption düğmelerinin altına çekmesin diye TabView'a title bar iskele
 //   penceresinin yüksekliği (DIP) MinHeight olarak verilir (RT2).
-// - Toolbar'ın boşluğunu geri alan island yükseklik kancası yalnızca bir
-//   CommandBarControl gerçekten gizlendiyse (g_commandBarCollapsed) ölçekler:
-//   XAML başarısız olursa toolbar kırpılmaz.
+// - Toolbar'ın boşluğunu geri alan island yükseklik kancası pencerenin ilk
+//   düzeninden itibaren ölçekler (g_commandBarExpected); XAML başarısız olursa
+//   ya da toolbar bulunamazsa beklenti düşer, toolbar kırpılmaz.
 // Yalnızca bir FileExplorerExtensions.* atası olan TabView'lara dokunulur.
 
 namespace wux = winrt::Microsoft::UI::Xaml;
@@ -2551,17 +2609,35 @@ struct XamlTarget {
     double rowHeight = 0;
 };
 
-// Bir CommandBarControl şu anda gizli mi? Island yükseklik kancası yalnızca
-// o zaman ölçekler (spec §5: XAML başarısız olursa toolbar kırpılmamalı).
+// Bir CommandBarControl şu anda gizli mi?
 std::atomic<bool> g_commandBarCollapsed{false};
+// Toolbar'ın gizlenmesi bekleniyor: XAML başarısız olana (ya da süre dolana)
+// kadar island baştan toolbar'sız yükseklikte kurulur (ShouldScaleIsland).
+std::atomic<bool> g_commandBarExpected{false};
+// Island'ı eski yükseklikle kurulmuş pencere olabilir (mod açık pencerelerin
+// üzerine yüklendi ya da beklenti düştü): toolbar gizlenince yeniden ölçülür.
+std::atomic<bool> g_islandLayoutStale{false};
 
 void NudgeExplorerLayouts();
 
 void SetCommandBarCollapsed(bool collapsed) {
     if (!collapsed) {
         g_commandBarCollapsed.store(false);
-    } else if (!g_commandBarCollapsed.exchange(true)) {
+    } else if (!g_commandBarCollapsed.exchange(true) &&
+               g_islandLayoutStale.exchange(false)) {
         // Kanca artık ölçekliyor; açık pencereler yeniden ölçsün.
+        NudgeExplorerLayouts();
+    }
+}
+
+// XAML kurulamadı ya da toolbar bulunamadı: island normal yüksekliğine döner,
+// toolbar kırpık kalmaz. Toolbar sonradan yine de gizlenirse
+// SetCommandBarCollapsed pencereleri yeniden ölçtürür.
+void DropCommandBarExpectation() {
+    if (g_commandBarExpected.exchange(false) && !g_commandBarCollapsed.load() &&
+        GetConfig()->settings.hideCommandBar) {
+        Wh_Log(L"XAML: command bar not hidden; restoring the island height");
+        g_islandLayoutStale.store(true);
         NudgeExplorerLayouts();
     }
 }
@@ -3488,6 +3564,11 @@ bool StartWorker(LPTHREAD_START_ROUTINE proc, void* param) {
     return true;
 }
 
+// Wh_ModBeforeUninit'te sinyallenir: yardımcı thread'ler beklemeyi bırakır.
+HANDLE g_stopEvent = nullptr;
+// İzleme başladıktan sonra toolbar'ın gizlenmesi için tanınan süre.
+constexpr DWORD kCommandBarTimeoutMs = 5000;
+
 DWORD WINAPI AdviseThreadProc(LPVOID param) {
     // Styler'daki gibi: AdviseVisualTreeChange SetSite'ın thread'inde
     // çağrılırsa bazen takılıyor; ayrı bir thread'de çağrılır.
@@ -3499,6 +3580,13 @@ DWORD WINAPI AdviseThreadProc(LPVOID param) {
     HRESULT hr = (*watcher)->Advise();
     Wh_Log(L"XAML: AdviseVisualTreeChange: 0x%08X",
            static_cast<unsigned>(hr));
+    if (SUCCEEDED(hr) &&
+        WaitForSingleObject(g_stopEvent, kCommandBarTimeoutMs) !=
+            WAIT_TIMEOUT) {
+        return 0;  // mod kaldırılıyor
+    }
+    // Toolbar bu süre içinde gizlendiyse hiçbir şey yapmaz.
+    DropCommandBarExpectation();
     return 0;
 }
 
@@ -3624,10 +3712,11 @@ __attribute__((used, section(".drectve"))) static const char kComExports[] =
 
 enum TapState : int { kTapIdle, kTapInjecting, kTapInjected };
 std::atomic<int> g_tapState{kTapIdle};
-// Wh_ModBeforeUninit'te sinyallenir: enjeksiyon thread'i beklemeyi bırakır.
-HANDLE g_stopEvent = nullptr;
 
-constexpr int kInjectAttempts = 20;
+// Island kurulana kadar sık yoklanır: enjeksiyon ne kadar erken olursa tab ve
+// toolbar o kadar az görünür. Başarısız bir enjeksiyon daha seyrek denenir.
+constexpr DWORD kInjectTimeoutMs = 10000;
+constexpr DWORD kInjectPollMs = 50;
 constexpr DWORD kInjectRetryMs = 500;
 
 BOOL CALLBACK FindExplorerXamlProc(HWND hwnd, LPARAM lParam) {
@@ -3692,11 +3781,15 @@ HRESULT InjectTap() {
 // enjekte eder. Başaramazsa durum kTapIdle'a döner; sonraki Explorer penceresi
 // yeniden dener.
 DWORD WINAPI InjectThreadProc(LPVOID) {
-    for (int attempt = 0; attempt < kInjectAttempts; attempt++) {
-        if (WaitForSingleObject(g_stopEvent, attempt ? kInjectRetryMs : 0) !=
-            WAIT_TIMEOUT) {
+    const unsigned long long start = GetTickCount64();
+    DWORD wait = 0;
+    bool stopped = false;
+    while (GetTickCount64() - start < kInjectTimeoutMs) {
+        if (WaitForSingleObject(g_stopEvent, wait) != WAIT_TIMEOUT) {
+            stopped = true;
             break;
         }
+        wait = kInjectPollMs;
         if (!(ScanExplorerWindows() & 2) ||
             !GetModuleHandleW(L"Microsoft.Internal.FrameworkUdk.dll")) {
             continue;  // XAML henüz yok
@@ -3708,8 +3801,13 @@ DWORD WINAPI InjectThreadProc(LPVOID) {
             g_tapState.store(kTapInjected);
             return 0;
         }
+        wait = kInjectRetryMs;
     }
     g_tapState.store(kTapIdle);
+    // Pencere yoksa (hemen kapandı) kırpılacak toolbar da yoktur.
+    if (!stopped && (ScanExplorerWindows() & 1)) {
+        DropCommandBarExpectation();
+    }
     return 0;
 }
 
@@ -3813,8 +3911,66 @@ BOOL CALLBACK NudgeExplorerProc(HWND hwnd, LPARAM) {
     return TRUE;
 }
 
+// Explorer cam (DWM) bölgesini ilk düzende kurar ve island'ın yüksekliği
+// sonradan değişince güncellemez. Island küçülürse eski bölgede kalan şeritteki
+// GDI yazıları şeffaf çizilir ve hiçbir yeniden boyama bunu düzeltmez; bölge
+// island'ın yeni alt kenarına çekilir ve pencere yeniden boyatılır.
+using GlassMap = std::unordered_map<HWND, int>;
+
+BOOL CALLBACK RefreshGlassProc(HWND hwnd, LPARAM lParam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !HasClassName(hwnd, L"CabinetWClass") ||
+        !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return TRUE;
+    }
+    HWND island = FindWindowExW(
+        hwnd, nullptr, L"Microsoft.UI.Content.DesktopChildSiteBridge", nullptr);
+    RECT client, rc;
+    if (!island || !GetClientRect(hwnd, &client) || !GetWindowRect(island, &rc)) {
+        return TRUE;
+    }
+    MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<POINT*>(&rc), 2);
+    std::optional<int> top = GlassTop(rc, client.bottom - client.top);
+    if (!top) {
+        return TRUE;
+    }
+    auto& applied = *reinterpret_cast<GlassMap*>(lParam);
+    auto it = applied.find(hwnd);
+    if (it != applied.end() && it->second == *top) {
+        return TRUE;
+    }
+    applied[hwnd] = *top;
+    MARGINS margins{0, 0, *top, 0};
+    HRESULT hr = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    if (FAILED(hr)) {
+        Wh_Log(L"DwmExtendFrameIntoClientArea failed (0x%08X)",
+               static_cast<unsigned>(hr));
+    }
+    RedrawWindow(hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    return TRUE;
+}
+
+constexpr int kGlassRefreshPasses = 20;
+constexpr DWORD kGlassRefreshMs = 50;
+
+// WM_SIZE eşzamansız işlenir; yeni düzen oturana kadar kısa aralıklarla bakılır.
+DWORD WINAPI RefreshGlassThreadProc(LPVOID) {
+    GlassMap applied;
+    for (int i = 0; i < kGlassRefreshPasses; i++) {
+        if (WaitForSingleObject(g_stopEvent, kGlassRefreshMs) != WAIT_TIMEOUT) {
+            break;
+        }
+        EnumWindows(RefreshGlassProc, reinterpret_cast<LPARAM>(&applied));
+    }
+    return 0;
+}
+
 void NudgeExplorerLayouts() {
     EnumWindows(NudgeExplorerProc, 0);
+    // Mod kaldırılırken yardımcı thread başlatılmaz; Wh_ModUninit kendisi yapar.
+    StartWorker(RefreshGlassThreadProc, nullptr);
 }
 
 // ===== Hooks =====
@@ -3868,10 +4024,11 @@ HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle,
 
 // XamlIslandViewAdapter::get_DesiredSizeInPhysicalPixels
 // (Windows.UI.FileExplorer.dll): Explorer XAML island'ının yüksekliğini buradan
-// alır; island içeriğin boyuna göre küçülmez. Toolbar gerçekten gizlendiyse
-// (g_commandBarCollapsed) yükseklik Styler'ın NoCommandBar değerine (136'da
-// 87) ölçeklenir, böylece toolbar'ın yeri boş bir şerit olarak kalmaz. XAML
-// enjeksiyonu başarısızsa ölçeklenmez; toolbar kırpılmaz.
+// alır; island içeriğin boyuna göre küçülmez. Toolbar gizlendiyse ya da
+// gizlenmesi bekleniyorsa (ShouldScaleIsland) yükseklik Styler'ın NoCommandBar
+// değerine (136'da 87) ölçeklenir, böylece toolbar'ın yeri boş bir şerit olarak
+// kalmaz. XAML enjeksiyonu başarısız olursa beklenti düşer ve yükseklik normale
+// döner (DropCommandBarExpectation); toolbar kırpılmaz.
 using XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_t =
     HRESULT (*)(void*, SIZE*);
 XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_t
@@ -3884,7 +4041,9 @@ HRESULT XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Hook(
         XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Original(pThis,
                                                                        size);
     if (SUCCEEDED(hr) && size && size->cy > 0 && !g_unloading.load() &&
-        g_commandBarCollapsed.load() && GetConfig()->settings.hideCommandBar) {
+        ShouldScaleIsland(GetConfig()->settings.hideCommandBar,
+                          g_commandBarCollapsed.load(),
+                          g_commandBarExpected.load())) {
         size->cy =
             MulDiv(size->cy, kFrameHeightNoCommandBar, kFrameHeightDefault);
     }
@@ -4863,6 +5022,9 @@ BOOL Wh_ModInit() {
                kHiddenMutexName, GetLastError());
     }
     ReloadConfig();
+    // Kancalardan önce: ilk pencere de baştan doğru yükseklikle kurulur.
+    g_commandBarExpected.store(GetConfig()->settings.hideCommandBar);
+    g_islandLayoutStale.store(false);
     ApplyHidden();
     if (!WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,
                                         &CreateWindowExW_Original)) {
@@ -4893,10 +5055,11 @@ void Wh_ModAfterInit() {
         InvalidateFileLists();
     }
     // Açık Explorer penceresi varsa TAP hemen (XAML hazırsa) enjekte edilir;
-    // yoksa ilk pencere oluşunca CreateWindowExW kancası tetikler.
-    // Island yükseklik kancası ancak bir toolbar gizlenince ölçekler; o anda
-    // (SetCommandBarCollapsed) pencereler yeniden ölçülür.
+    // yoksa ilk pencere oluşunca CreateWindowExW kancası tetikler. Bu pencereler
+    // toolbar'lı yükseklikle kurulmuştu; toolbar gizlenince
+    // (SetCommandBarCollapsed) yeniden ölçülürler.
     if (ScanExplorerWindows() & 1) {
+        g_islandLayoutStale.store(true);
         RequestTapInjection();
     }
 }
@@ -4946,8 +5109,14 @@ void Wh_ModUninit() {
     // 2. XAML değişikliklerini sahibi olan UI thread'lerinde geri al.
     RestoreXaml();
     if (hadCommandBarHidden) {
-        // Island yükseklik kancası kalktı; Explorer yeniden ölçsün.
+        // Island yükseklik kancası kalktı; Explorer yeniden ölçsün. Cam bölgesi
+        // de normal yüksekliğe döner (yardımcı thread'ler artık başlatılmaz).
         NudgeExplorerLayouts();
+        GlassMap applied;
+        for (int i = 0; i < 6; i++) {
+            Sleep(kGlassRefreshMs);
+            EnumWindows(RefreshGlassProc, reinterpret_cast<LPARAM>(&applied));
+        }
     }
     // 3. Registry ile gizleme (ApplyHidden artık g_unloading yüzünden
     // yeniden gizlemez).
@@ -5006,6 +5175,12 @@ void Wh_ModUninit() {
 void Wh_ModSettingsChanged() {
     bool oldHideCommandBar = GetConfig()->settings.hideCommandBar;
     ReloadConfig();
+    if (GetConfig()->settings.hideCommandBar != oldHideCommandBar) {
+        // TAP zaten kuruluysa toolbar aşağıda hemen gizlenir; beklenti yalnızca
+        // enjeksiyon daha yapılmadıysa gerekir.
+        g_commandBarExpected.store(!oldHideCommandBar &&
+                                   g_tapState.load() != kTapInjected);
+    }
     ApplyHidden();
 
     // XAML: izlenen elemanlar yeni ayarlara getirilir; gizleme yeni açıldıysa

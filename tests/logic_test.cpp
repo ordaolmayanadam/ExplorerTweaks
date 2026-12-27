@@ -106,6 +106,28 @@ static void test_needs_view_fix() {
     CHECK(!NeedsViewFix(false, false, false)); // öğe yok
 }
 
+// Island yüksekliği: toolbar gizlenmesi beklenirken (XAML henüz kurulmadı) de
+// ölçeklenir; beklenti düşerse yalnızca toolbar gerçekten gizliyse.
+static void test_scale_island_height() {
+    CHECK(ShouldScaleIsland(true, false, true));    // ilk düzen, XAML bekleniyor
+    CHECK(ShouldScaleIsland(true, true, false));    // toolbar gizlendi
+    CHECK(ShouldScaleIsland(true, true, true));
+    CHECK(!ShouldScaleIsland(true, false, false));  // XAML başarısız: kırpma
+    CHECK(!ShouldScaleIsland(false, true, true));   // ayar kapalı
+    CHECK(!ShouldScaleIsland(false, false, true));
+}
+
+// Cam (DWM) bölgesinin üst kenar boşluğu: island'ın alt kenarı.
+static void test_glass_top() {
+    CHECK(GlassTop(RECT{13, 4, 2386, 174}, 1546) == 174);
+    CHECK(GlassTop(RECT{13, 4, 2386, 272}, 1546) == 272);
+    // Ön yüklenmiş gizli pencere: island bütün pencereyi kaplar, dokunulmaz.
+    CHECK(!GlassTop(RECT{13, 0, 2386, 1546}, 1546));
+    CHECK(!GlassTop(RECT{0, 0, 0, 0}, 1546));       // island henüz boş
+    CHECK(!GlassTop(RECT{13, -200, 2386, -30}, 1546));
+    CHECK(!GlassTop(RECT{13, 4, 2386, 174}, 0));
+}
+
 static void test_unlisted_after_listed() {
     auto entries = SampleEntries();
     entries.push_back({L"Network", false});
@@ -664,6 +686,8 @@ int main() {
     test_default_pinned_mid_list();
     test_first_visible_after_sort();
     test_needs_view_fix();
+    test_scale_island_height();
+    test_glass_top();
     test_unlisted_after_listed();
     test_unresolved_rule_ignored();
     test_duplicate_and_empty_rules();
