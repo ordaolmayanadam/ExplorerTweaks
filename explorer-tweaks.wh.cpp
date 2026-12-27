@@ -7,7 +7,7 @@
 // @license         GPL-3.0
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -lgdi32 -lole32 -loleaut32 -lshlwapi -lruntimeobject
+// @compilerOptions -lcomctl32 -lgdi32 -lole32 -loleaut32 -lshlwapi -lruntimeobject -ldwmapi
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -297,6 +297,44 @@ inline std::vector<int> ComputeOrder(
     return result;
 }
 
+// Fazladan öğe kararında kullanılan kök çocuğu.
+struct RootItem {
+    std::wstring name;  // orijinal ad
+    bool pinned = false;
+    bool busy = false;  // seçili ya da yüklenmiş çocukları var
+};
+
+// Kabuk yenilemesinden sonra Explorer, yeniden sıralanmış ağaca This PC'yi
+// ikinci kez ya da gizli Home'u ekleyebilir. Kaldırılacak öğelerin
+// indekslerini döner: This PC'nin fazla kopyaları (sondan başlayarak, en az
+// biri kalır) ve homeUnexpected ise Home. Pinli ya da kullanımdaki (busy)
+// öğelere dokunulmaz; boş ad hiçbir şeyle eşleşmez.
+inline std::vector<int> FindExtraItems(const std::vector<RootItem>& items,
+                                       std::wstring_view thisPcName,
+                                       std::wstring_view homeName,
+                                       bool homeUnexpected) {
+    auto is = [](const RootItem& item, std::wstring_view name) {
+        return !item.pinned && !name.empty() && NamesEqual(item.name, name);
+    };
+    int copies = 0;
+    for (const RootItem& item : items) {
+        copies += is(item, thisPcName);
+    }
+    std::vector<int> extra;
+    for (int i = static_cast<int>(items.size()) - 1; i >= 0; i--) {
+        if (items[i].busy) {
+            continue;
+        }
+        if (copies > 1 && is(items[i], thisPcName)) {
+            copies--;
+            extra.push_back(i);
+        } else if (homeUnexpected && is(items[i], homeName)) {
+            extra.push_back(i);
+        }
+    }
+    return extra;
+}
+
 // Ağacın ilk görünür öğesi (TVGN_FIRSTVISIBLE): yok, gizli kök, kökün bir
 // çocuğu (index: o çocuğun sıralamadan önceki indeksi) ya da daha derin bir öğe.
 enum class TopItemKind { None, Root, RootChild, Other };
@@ -343,6 +381,29 @@ inline TopItem FirstVisibleAfterSort(const std::vector<int>& order,
 // kaydırdıysa (scrolled) ya da ilk görünür öğe yoksa dokunulmaz.
 inline bool NeedsViewFix(bool scrolled, bool hasTop, bool topIsAnchor) {
     return !scrolled && hasTop && !topIsAnchor;
+}
+
+// ----- XAML island yüksekliği -----
+
+// Island yüksekliği toolbar'sız değere ölçeklensin mi? Toolbar gerçekten
+// gizlendiyse (collapsed) ya da gizlenmesi bekleniyorsa (expected: XAML henüz
+// kurulmadı ve başarısız da olmadı). Beklenti baştan hesaba katılmazsa pencere
+// yüksek açılıp görünürken küçülür; DWM cam bölgesi eski yükseklikte kalır ve o
+// şeritteki GDI yazıları şeffaf (silik) çizilir.
+inline bool ShouldScaleIsland(bool hideCommandBar, bool collapsed,
+                              bool expected) {
+    return hideCommandBar && (collapsed || expected);
+}
+
+// Pencerenin üstündeki DWM cam bölgesinin yüksekliği: island'ın alt kenarı
+// (istemci koord.). Island henüz boşsa ya da istemci alanının yarısından
+// fazlasını kaplıyorsa (ön yüklenmiş, gösterilmemiş pencere) nullopt.
+inline std::optional<int> GlassTop(const RECT& island, int clientHeight) {
+    if (island.bottom <= island.top || island.bottom <= 0 ||
+        island.bottom > clientHeight / 2) {
+        return std::nullopt;
+    }
+    return island.bottom;
 }
 
 // ----- Gizleme: yedek listesi ve yedek değeri -----
@@ -815,6 +876,7 @@ inline HeaderGeometry NextHeaderGeometry(const HeaderGeometry& stored,
 #ifndef ET_LOGIC_ONLY
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <ocidl.h>
 #include <uxtheme.h>
 #include <shlobj.h>
@@ -897,6 +959,9 @@ struct Config {
     // effectiveMatch[i]: navItems[i]'nin eşleşme metni. CLSID kuralları için
     // çözülen görünen ad; çözülemezse boş.
     std::vector<std::wstring> effectiveMatch;
+    // This PC ve Home'un görünen adları (bkz. RemoveExtraItems).
+    std::wstring thisPcName;
+    std::wstring homeName;
 };
 
 std::mutex g_configMutex;
@@ -951,6 +1016,9 @@ Settings LoadSettings() {
 
 // "shell:::{CLSID}" öğesinin o anki görünen adı. COM başlatılmış bir thread'de
 // çağrılmalıdır. Hata olursa boş döner.
+constexpr wchar_t kThisPcClsid[] = L"{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+constexpr wchar_t kHomeClsid[] = L"{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
+
 std::wstring ResolveClsidDisplayName(std::wstring_view clsid) {
     std::wstring path = L"shell:::";
     path.append(clsid);
@@ -1022,6 +1090,8 @@ void ReloadConfig() {
     auto config = std::make_shared<Config>();
     config->settings = LoadSettings();
     config->effectiveMatch = ResolveRules(config->settings);
+    config->thisPcName = ResolveClsidDisplayName(kThisPcClsid);
+    config->homeName = ResolveClsidDisplayName(kHomeClsid);
 
     std::shared_ptr<const Config> old;
     {
@@ -1551,6 +1621,10 @@ constexpr UINT kResortDelayMs = 50;
 // zamanlayıcı kimlikleriyle çakışmasın diye ASCII "ETV3" seçildi.
 constexpr UINT_PTR kViewFixTimerId = 0x45545633;
 constexpr UINT kViewFixDelayMs = 150;
+// Ağaç dolmaya başladıktan sonra bu süre içinde görülen Home gerçek sayılır.
+constexpr unsigned long long kTreeSetupMs = 2000;
+// Yeniden çizimi kapalı ağaçta RemoveExtraItems en çok bu kadar ertelenir.
+constexpr int kMaxExtraRetries = 20;
 
 // Ağaca gönderilir (PostMessage): adları yeniden uygula ve yeniden sırala.
 // Wh_ModInit'te kaydedilir.
@@ -1576,6 +1650,18 @@ struct TreeState {
     // ResortTree bu ağaçta gerçekten TVM_SORTCHILDRENCB gönderdi. Bundan sonra
     // CNscTree'nin ağaç işlemleri görünümü bayatlatabilir; bkz. FixTreeView.
     bool reordered = false;
+    // Kök çocukları değişti, henüz yeniden sıralanmadı / görünüm denetlenmedi.
+    // Zamanlayıcılar (WM_TIMER) WM_PAINT'ten sonra işlenir; beklenirse ağaç
+    // önce Windows'un sırasıyla çizilip sonra zıplar. Bkz. FlushBeforePaint.
+    bool resortPending = false;
+    bool viewFixPending = false;
+    // RemoveExtraItems: ağacın ilk dolu görüldüğü an (0: henüz değil) ve
+    // Home'un kurulum sırasında var olup olmadığı (varsa gerçektir, kalır).
+    unsigned long long filledAt = 0;
+    bool homeExpected = false;
+    int extraRetries = 0;
+    // Ayraç boşluğunu kapattığımız öğe (UpdateFirstDivider); yoksa nullptr.
+    HTREEITEM clearedDivider = nullptr;
     // FixTreeView'in bu ağaç için uygulandığı günlüğe yazıldı mı (bir kez).
     bool viewFixLogged = false;
 };
@@ -1653,6 +1739,9 @@ bool IsRootChild(HWND tree, HTREEITEM item) {
 void ArmResort(HWND tree) {
     // Aynı kimlikle SetTimer zamanlayıcıyı yeniden başlatır (debounce).
     SetTimer(tree, kTreeId, kResortDelayMs, nullptr);
+    if (TreeState* state = GetTreeState(tree)) {
+        state->resortPending = true;
+    }
 }
 
 using TargetMap = std::unordered_map<LPARAM, int>;
@@ -1679,8 +1768,9 @@ struct SortingGuard {
 // Kendi işlemlerimiz (g_sorting) ve mod kaldırılırken kurulmaz; aksi halde
 // onarımın kendi TVM_SELECTITEM / WM_SETREDRAW çağrıları sonsuza dek
 // yeniden kurardı.
-void ArmViewFix(HWND tree, const TreeState* state) {
+void ArmViewFix(HWND tree, TreeState* state) {
     if (state && state->reordered && !g_sorting && !g_unloading.load()) {
+        state->viewFixPending = true;
         SetTimer(tree, kViewFixTimerId, kViewFixDelayMs, nullptr);
     }
 }
@@ -1755,14 +1845,17 @@ void FixTreeView(HWND tree) {
 // tutulur: callback metinli öğelerde TVM_GETITEMW ebeveyne TVN_GETDISPINFOW
 // gönderir ve ebeveynin buna tepkisi (ör. TVM_SETITEMW) zamanlayıcıyı yeniden
 // kurup sonsuz bir döngü başlatmamalıdır.
-void ResortTree(HWND tree) {
+void SortRootChildren(HWND tree) {
     SortingGuard guard;
 
+    TreeState* state = GetTreeState(tree);
+    if (state) {
+        state->resortPending = false;
+    }
     HTREEITEM root = GetRootItem(tree);
     if (!root) {
         return;
     }
-    TreeState* state = GetTreeState(tree);
 
     std::vector<NavEntry> entries;
     std::vector<LPARAM> params;
@@ -1876,7 +1969,150 @@ void ResortTree(HWND tree) {
     // ResortTree g_sorting altında çalıştığı için sıralama mesajı zamanlayıcıyı
     // kurmadı; ilk onarım denetimi burada kurulur.
     if (state && !g_unloading.load()) {
+        state->viewFixPending = true;
         SetTimer(tree, kViewFixTimerId, kViewFixDelayMs, nullptr);
+    }
+}
+
+// Kabuk yenilemesinin eklediği fazladan öğeleri kaldırır (FindExtraItems).
+// Yalnızca zamanlayıcıdan, ağaç durulunca çağrılır: CNscTree eklediği öğenin
+// tutamacını hâlâ kullanıyor olabileceği için ekleme ya da boyama sırasında
+// silinmez; yeniden çizim kapalıysa (toplu işlem) ertelenir.
+void RemoveExtraItems(HWND tree) {
+    TreeState* state = GetTreeState(tree);
+    HTREEITEM root = GetRootItem(tree);
+    if (!state || !root || g_unloading.load()) {
+        return;
+    }
+    if (!(GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE)) {
+        if (state->extraRetries < kMaxExtraRetries) {
+            state->extraRetries++;
+            ArmResort(tree);
+        }
+        return;
+    }
+    state->extraRetries = 0;
+
+    auto config = GetConfig();
+    HTREEITEM caret = TreeView_GetSelection(tree);
+    std::vector<RootItem> items;
+    std::vector<HTREEITEM> handles;
+    {
+        SortingGuard guard;
+        for (HTREEITEM item = TreeView_GetChild(tree, root); item;
+             item = TreeView_GetNextSibling(tree, item)) {
+            wchar_t text[MAX_PATH] = L"";
+            TVITEMW tvi{};
+            tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_STATE;
+            tvi.hItem = item;
+            tvi.stateMask = TVIS_STATEIMAGEMASK;
+            tvi.pszText = text;
+            tvi.cchTextMax = ARRAYSIZE(text);
+            if (!SendMessageW(tree, TVM_GETITEMW, 0,
+                              reinterpret_cast<LPARAM>(&tvi))) {
+                return;
+            }
+            RootItem entry;
+            entry.name = OriginalName(state, item, TextOf(tvi.pszText));
+            entry.pinned = ((tvi.state & TVIS_STATEIMAGEMASK) >> 12) == 1;
+            entry.busy = item == caret || TreeView_GetChild(tree, item);
+            items.push_back(std::move(entry));
+            handles.push_back(item);
+        }
+    }
+    if (items.empty()) {
+        return;
+    }
+
+    unsigned long long now = GetTickCount64();
+    if (!state->filledAt) {
+        state->filledAt = now;
+    }
+    if (now - state->filledAt < kTreeSetupMs && !config->homeName.empty()) {
+        for (const RootItem& item : items) {
+            if (!item.pinned && NamesEqual(item.name, config->homeName)) {
+                state->homeExpected = true;
+            }
+        }
+    }
+
+    for (int i : FindExtraItems(items, config->thisPcName, config->homeName,
+                                !state->homeExpected)) {
+        Wh_Log(L"RemoveExtraItems: removing \"%s\"", items[i].name.c_str());
+        TreeView_DeleteItem(tree, handles[i]);
+    }
+}
+
+int GetItemIntegral(HWND tree, HTREEITEM item) {
+    TVITEMEXW tvi{};
+    tvi.mask = TVIF_HANDLE | TVIF_INTEGRAL;
+    tvi.hItem = item;
+    return SendMessageW(tree, TVM_GETITEMW, 0, reinterpret_cast<LPARAM>(&tvi))
+               ? tvi.iIntegral
+               : 0;
+}
+
+void SetItemIntegral(HWND tree, HTREEITEM item, int integral) {
+    TVITEMEXW tvi{};
+    tvi.mask = TVIF_HANDLE | TVIF_INTEGRAL;
+    tvi.hItem = item;
+    tvi.iIntegral = integral;
+    SendMessageW(tree, TVM_SETITEMW, 0, reinterpret_cast<LPARAM>(&tvi));
+}
+
+// Explorer grup ayracını öğenin yüksekliğini ikiye katlayıp (iIntegral = 2)
+// üstüne çizerek yapar. Sıralamayla en üste gelen öğede ayraç anlamsızdır:
+// boşluk burada kapatılır, çizgi CNscTree_DrawDivider_Hook'ta atlanır. Öğe
+// artık ilk değilse ya da restore verilirse boşluk geri açılır.
+void UpdateFirstDivider(HWND tree, bool restore = false) {
+    TreeState* state = GetTreeState(tree);
+    HTREEITEM root = GetRootItem(tree);
+    if (!state || !root) {
+        return;
+    }
+    SortingGuard guard;
+    // state->reordered'a bakılmaz: mod yeniden yüklendiğinde ağaç zaten sıralı
+    // ama ayraç önceki yüklemeden kalmış olabilir.
+    HTREEITEM first = restore || g_unloading.load()
+                          ? nullptr
+                          : TreeView_GetChild(tree, root);
+    bool changed = false;
+    if (state->clearedDivider && state->clearedDivider != first) {
+        SetItemIntegral(tree, state->clearedDivider, 2);
+        state->clearedDivider = nullptr;
+        changed = true;
+    }
+    if (first && GetItemIntegral(tree, first) == 2) {
+        SetItemIntegral(tree, first, 1);
+        state->clearedDivider = first;
+        changed = true;
+    }
+    if (changed && !g_unloading.load()) {
+        state->viewFixPending = true;
+        SetTimer(tree, kViewFixTimerId, kViewFixDelayMs, nullptr);
+    }
+}
+
+void ResortTree(HWND tree) {
+    SortRootChildren(tree);
+    UpdateFirstDivider(tree);
+}
+
+// Bekleyen sıralamayı ve görünüm onarımını WM_PAINT işlenmeden hemen önce
+// uygular; böylece ağaç hiçbir zaman sıralanmamış çizilmez. Yalnızca bir
+// değişiklikten sonraki ilk boyamada iş yapar. Zamanlayıcılar durdurulmaz:
+// işlemler durulunca son denetimi (ve CLSID yeniden denemesini) onlar yapar;
+// sıra zaten doğruysa hiçbir şey değiştirmezler.
+void FlushBeforePaint(HWND tree, TreeState* state) {
+    if (!state || g_sorting || g_unloading.load()) {
+        return;
+    }
+    if (state->resortPending) {
+        ResortTree(tree);
+    }
+    if (state->viewFixPending) {
+        state->viewFixPending = false;
+        FixTreeView(tree);
     }
 }
 
@@ -2011,8 +2247,12 @@ LRESULT OnDeleteItem(HWND tree, TreeState* state, WPARAM wParam,
     if (result && state) {
         if (all) {
             state->originalNames.clear();
+            state->clearedDivider = nullptr;
         } else {
             state->originalNames.erase(item);
+            if (state->clearedDivider == item) {
+                state->clearedDivider = nullptr;
+            }
         }
     }
     if (rootChild && result && !g_sorting) {
@@ -2028,7 +2268,13 @@ LRESULT OnSetItem(HWND tree, TreeState* state, WPARAM wParam, LPARAM lParam) {
     bool pinChange =
         (tvi->mask & TVIF_STATE) && (tvi->stateMask & TVIS_STATEIMAGEMASK);
     bool textChange = (tvi->mask & TVIF_TEXT) != 0;
-    bool rootChild = (pinChange || textChange) && IsRootChild(tree, tvi->hItem);
+    // Explorer ayracı yeniden kurarsa UpdateFirstDivider tekrar bakmalıdır.
+    bool dividerChange = (tvi->mask & TVIF_INTEGRAL) && !g_sorting;
+    if (dividerChange && state && state->clearedDivider == tvi->hItem) {
+        state->clearedDivider = nullptr;
+    }
+    bool rootChild = (pinChange || textChange || dividerChange) &&
+                     IsRootChild(tree, tvi->hItem);
     bool rename = rootChild && textChange && state;
 
     // Metin bizim gösterdiğimiz yeni adsa olduğu gibi iletilir; yeni bir
@@ -2157,6 +2403,8 @@ void RetryClsidResolution(HWND tree) {
     auto config = std::make_shared<Config>();
     config->settings = base->settings;
     config->effectiveMatch = std::move(match);
+    config->thisPcName = base->thisPcName;
+    config->homeName = base->homeName;
     std::shared_ptr<const Config> old;
     {
         std::lock_guard<std::mutex> lock(g_configMutex);
@@ -2258,6 +2506,9 @@ void DetachTree(HWND tree, bool windowDestroyed = false) {
     KillTimer(tree, kRetryTimerId);
     KillTimer(tree, kViewFixTimerId);
     TreeState* state = GetTreeState(tree);
+    if (state && !windowDestroyed) {
+        UpdateFirstDivider(tree, true);
+    }
     if (state && state->savedStateList && !windowDestroyed) {
         OwnStateListCall own;
         if (!TreeView_GetImageList(tree, TVSIL_STATE)) {
@@ -2334,6 +2585,7 @@ LRESULT CALLBACK TreeSubclassProc(HWND hwnd,
                 // Yeni çözülürse Config yayınlanır ve tüm ağaçlara (bu ağaç
                 // dahil) yeniden uygulama mesajı bırakılır.
                 RetryClsidResolution(hwnd);
+                RemoveExtraItems(hwnd);
                 ResortTree(hwnd);
                 return 0;
             }
@@ -2352,6 +2604,9 @@ LRESULT CALLBACK TreeSubclassProc(HWND hwnd,
         // Vurgu kancası yalnızca bu çağrılar sürerken müdahale eder.
         case WM_PAINT:
         case WM_PRINTCLIENT: {
+            if (msg == WM_PAINT) {
+                FlushBeforePaint(hwnd, state);
+            }
             PaintingTreeScope paintScope(hwnd);
             return DefSubclassProc(hwnd, msg, wParam, lParam);
         }
@@ -2513,9 +2768,9 @@ void ForEachNavTree(void (*fn)(HWND)) {
 //   şeridi olarak kalır. Boşalan TabView'ın Auto satırı küçülüp adres satırını
 //   caption düğmelerinin altına çekmesin diye TabView'a title bar iskele
 //   penceresinin yüksekliği (DIP) MinHeight olarak verilir (RT2).
-// - Toolbar'ın boşluğunu geri alan island yükseklik kancası yalnızca bir
-//   CommandBarControl gerçekten gizlendiyse (g_commandBarCollapsed) ölçekler:
-//   XAML başarısız olursa toolbar kırpılmaz.
+// - Toolbar'ın boşluğunu geri alan island yükseklik kancası pencerenin ilk
+//   düzeninden itibaren ölçekler (g_commandBarExpected); XAML başarısız olursa
+//   ya da toolbar bulunamazsa beklenti düşer, toolbar kırpılmaz.
 // Yalnızca bir FileExplorerExtensions.* atası olan TabView'lara dokunulur.
 
 namespace wux = winrt::Microsoft::UI::Xaml;
@@ -2551,17 +2806,35 @@ struct XamlTarget {
     double rowHeight = 0;
 };
 
-// Bir CommandBarControl şu anda gizli mi? Island yükseklik kancası yalnızca
-// o zaman ölçekler (spec §5: XAML başarısız olursa toolbar kırpılmamalı).
+// Bir CommandBarControl şu anda gizli mi?
 std::atomic<bool> g_commandBarCollapsed{false};
+// Toolbar'ın gizlenmesi bekleniyor: XAML başarısız olana (ya da süre dolana)
+// kadar island baştan toolbar'sız yükseklikte kurulur (ShouldScaleIsland).
+std::atomic<bool> g_commandBarExpected{false};
+// Island'ı eski yükseklikle kurulmuş pencere olabilir (mod açık pencerelerin
+// üzerine yüklendi ya da beklenti düştü): toolbar gizlenince yeniden ölçülür.
+std::atomic<bool> g_islandLayoutStale{false};
 
 void NudgeExplorerLayouts();
 
 void SetCommandBarCollapsed(bool collapsed) {
     if (!collapsed) {
         g_commandBarCollapsed.store(false);
-    } else if (!g_commandBarCollapsed.exchange(true)) {
+    } else if (!g_commandBarCollapsed.exchange(true) &&
+               g_islandLayoutStale.exchange(false)) {
         // Kanca artık ölçekliyor; açık pencereler yeniden ölçsün.
+        NudgeExplorerLayouts();
+    }
+}
+
+// XAML kurulamadı ya da toolbar bulunamadı: island normal yüksekliğine döner,
+// toolbar kırpık kalmaz. Toolbar sonradan yine de gizlenirse
+// SetCommandBarCollapsed pencereleri yeniden ölçtürür.
+void DropCommandBarExpectation() {
+    if (g_commandBarExpected.exchange(false) && !g_commandBarCollapsed.load() &&
+        GetConfig()->settings.hideCommandBar) {
+        Wh_Log(L"XAML: command bar not hidden; restoring the island height");
+        g_islandLayoutStale.store(true);
         NudgeExplorerLayouts();
     }
 }
@@ -3488,6 +3761,11 @@ bool StartWorker(LPTHREAD_START_ROUTINE proc, void* param) {
     return true;
 }
 
+// Wh_ModBeforeUninit'te sinyallenir: yardımcı thread'ler beklemeyi bırakır.
+HANDLE g_stopEvent = nullptr;
+// İzleme başladıktan sonra toolbar'ın gizlenmesi için tanınan süre.
+constexpr DWORD kCommandBarTimeoutMs = 5000;
+
 DWORD WINAPI AdviseThreadProc(LPVOID param) {
     // Styler'daki gibi: AdviseVisualTreeChange SetSite'ın thread'inde
     // çağrılırsa bazen takılıyor; ayrı bir thread'de çağrılır.
@@ -3499,6 +3777,13 @@ DWORD WINAPI AdviseThreadProc(LPVOID param) {
     HRESULT hr = (*watcher)->Advise();
     Wh_Log(L"XAML: AdviseVisualTreeChange: 0x%08X",
            static_cast<unsigned>(hr));
+    if (SUCCEEDED(hr) &&
+        WaitForSingleObject(g_stopEvent, kCommandBarTimeoutMs) !=
+            WAIT_TIMEOUT) {
+        return 0;  // mod kaldırılıyor
+    }
+    // Toolbar bu süre içinde gizlendiyse hiçbir şey yapmaz.
+    DropCommandBarExpectation();
     return 0;
 }
 
@@ -3624,10 +3909,11 @@ __attribute__((used, section(".drectve"))) static const char kComExports[] =
 
 enum TapState : int { kTapIdle, kTapInjecting, kTapInjected };
 std::atomic<int> g_tapState{kTapIdle};
-// Wh_ModBeforeUninit'te sinyallenir: enjeksiyon thread'i beklemeyi bırakır.
-HANDLE g_stopEvent = nullptr;
 
-constexpr int kInjectAttempts = 20;
+// Island kurulana kadar sık yoklanır: enjeksiyon ne kadar erken olursa tab ve
+// toolbar o kadar az görünür. Başarısız bir enjeksiyon daha seyrek denenir.
+constexpr DWORD kInjectTimeoutMs = 10000;
+constexpr DWORD kInjectPollMs = 50;
 constexpr DWORD kInjectRetryMs = 500;
 
 BOOL CALLBACK FindExplorerXamlProc(HWND hwnd, LPARAM lParam) {
@@ -3692,11 +3978,15 @@ HRESULT InjectTap() {
 // enjekte eder. Başaramazsa durum kTapIdle'a döner; sonraki Explorer penceresi
 // yeniden dener.
 DWORD WINAPI InjectThreadProc(LPVOID) {
-    for (int attempt = 0; attempt < kInjectAttempts; attempt++) {
-        if (WaitForSingleObject(g_stopEvent, attempt ? kInjectRetryMs : 0) !=
-            WAIT_TIMEOUT) {
+    const unsigned long long start = GetTickCount64();
+    DWORD wait = 0;
+    bool stopped = false;
+    while (GetTickCount64() - start < kInjectTimeoutMs) {
+        if (WaitForSingleObject(g_stopEvent, wait) != WAIT_TIMEOUT) {
+            stopped = true;
             break;
         }
+        wait = kInjectPollMs;
         if (!(ScanExplorerWindows() & 2) ||
             !GetModuleHandleW(L"Microsoft.Internal.FrameworkUdk.dll")) {
             continue;  // XAML henüz yok
@@ -3708,8 +3998,13 @@ DWORD WINAPI InjectThreadProc(LPVOID) {
             g_tapState.store(kTapInjected);
             return 0;
         }
+        wait = kInjectRetryMs;
     }
     g_tapState.store(kTapIdle);
+    // Pencere yoksa (hemen kapandı) kırpılacak toolbar da yoktur.
+    if (!stopped && (ScanExplorerWindows() & 1)) {
+        DropCommandBarExpectation();
+    }
     return 0;
 }
 
@@ -3813,8 +4108,66 @@ BOOL CALLBACK NudgeExplorerProc(HWND hwnd, LPARAM) {
     return TRUE;
 }
 
+// Explorer cam (DWM) bölgesini ilk düzende kurar ve island'ın yüksekliği
+// sonradan değişince güncellemez. Island küçülürse eski bölgede kalan şeritteki
+// GDI yazıları şeffaf çizilir ve hiçbir yeniden boyama bunu düzeltmez; bölge
+// island'ın yeni alt kenarına çekilir ve pencere yeniden boyatılır.
+using GlassMap = std::unordered_map<HWND, int>;
+
+BOOL CALLBACK RefreshGlassProc(HWND hwnd, LPARAM lParam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !HasClassName(hwnd, L"CabinetWClass") ||
+        !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return TRUE;
+    }
+    HWND island = FindWindowExW(
+        hwnd, nullptr, L"Microsoft.UI.Content.DesktopChildSiteBridge", nullptr);
+    RECT client, rc;
+    if (!island || !GetClientRect(hwnd, &client) || !GetWindowRect(island, &rc)) {
+        return TRUE;
+    }
+    MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<POINT*>(&rc), 2);
+    std::optional<int> top = GlassTop(rc, client.bottom - client.top);
+    if (!top) {
+        return TRUE;
+    }
+    auto& applied = *reinterpret_cast<GlassMap*>(lParam);
+    auto it = applied.find(hwnd);
+    if (it != applied.end() && it->second == *top) {
+        return TRUE;
+    }
+    applied[hwnd] = *top;
+    MARGINS margins{0, 0, *top, 0};
+    HRESULT hr = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    if (FAILED(hr)) {
+        Wh_Log(L"DwmExtendFrameIntoClientArea failed (0x%08X)",
+               static_cast<unsigned>(hr));
+    }
+    RedrawWindow(hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    return TRUE;
+}
+
+constexpr int kGlassRefreshPasses = 20;
+constexpr DWORD kGlassRefreshMs = 50;
+
+// WM_SIZE eşzamansız işlenir; yeni düzen oturana kadar kısa aralıklarla bakılır.
+DWORD WINAPI RefreshGlassThreadProc(LPVOID) {
+    GlassMap applied;
+    for (int i = 0; i < kGlassRefreshPasses; i++) {
+        if (WaitForSingleObject(g_stopEvent, kGlassRefreshMs) != WAIT_TIMEOUT) {
+            break;
+        }
+        EnumWindows(RefreshGlassProc, reinterpret_cast<LPARAM>(&applied));
+    }
+    return 0;
+}
+
 void NudgeExplorerLayouts() {
     EnumWindows(NudgeExplorerProc, 0);
+    // Mod kaldırılırken yardımcı thread başlatılmaz; Wh_ModUninit kendisi yapar.
+    StartWorker(RefreshGlassThreadProc, nullptr);
 }
 
 // ===== Hooks =====
@@ -3868,10 +4221,11 @@ HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle,
 
 // XamlIslandViewAdapter::get_DesiredSizeInPhysicalPixels
 // (Windows.UI.FileExplorer.dll): Explorer XAML island'ının yüksekliğini buradan
-// alır; island içeriğin boyuna göre küçülmez. Toolbar gerçekten gizlendiyse
-// (g_commandBarCollapsed) yükseklik Styler'ın NoCommandBar değerine (136'da
-// 87) ölçeklenir, böylece toolbar'ın yeri boş bir şerit olarak kalmaz. XAML
-// enjeksiyonu başarısızsa ölçeklenmez; toolbar kırpılmaz.
+// alır; island içeriğin boyuna göre küçülmez. Toolbar gizlendiyse ya da
+// gizlenmesi bekleniyorsa (ShouldScaleIsland) yükseklik Styler'ın NoCommandBar
+// değerine (136'da 87) ölçeklenir, böylece toolbar'ın yeri boş bir şerit olarak
+// kalmaz. XAML enjeksiyonu başarısız olursa beklenti düşer ve yükseklik normale
+// döner (DropCommandBarExpectation); toolbar kırpılmaz.
 using XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_t =
     HRESULT (*)(void*, SIZE*);
 XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_t
@@ -3884,7 +4238,9 @@ HRESULT XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Hook(
         XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Original(pThis,
                                                                        size);
     if (SUCCEEDED(hr) && size && size->cy > 0 && !g_unloading.load() &&
-        g_commandBarCollapsed.load() && GetConfig()->settings.hideCommandBar) {
+        ShouldScaleIsland(GetConfig()->settings.hideCommandBar,
+                          g_commandBarCollapsed.load(),
+                          g_commandBarExpected.load())) {
         size->cy =
             MulDiv(size->cy, kFrameHeightNoCommandBar, kFrameHeightDefault);
     }
@@ -3979,6 +4335,15 @@ using CNscTree_DrawDivider_t = void (*)(void*, HDC, HTREEITEM);
 CNscTree_DrawDivider_t CNscTree_DrawDivider_Original;
 
 void CNscTree_DrawDivider_Hook(void* pThis, HDC hdc, HTREEITEM item) {
+    // En üstteki öğenin ayracı çizilmez (bkz. UpdateFirstDivider).
+    if (t_paintingTree && item && !g_unloading.load()) {
+        TreeState* state = GetTreeState(t_paintingTree);
+        HTREEITEM root = GetRootItem(t_paintingTree);
+        if (state && root &&
+            TreeView_GetChild(t_paintingTree, root) == item) {
+            return;
+        }
+    }
     DividerScope scope;
     CNscTree_DrawDivider_Original(pThis, hdc, item);
 }
@@ -4863,6 +5228,9 @@ BOOL Wh_ModInit() {
                kHiddenMutexName, GetLastError());
     }
     ReloadConfig();
+    // Kancalardan önce: ilk pencere de baştan doğru yükseklikle kurulur.
+    g_commandBarExpected.store(GetConfig()->settings.hideCommandBar);
+    g_islandLayoutStale.store(false);
     ApplyHidden();
     if (!WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,
                                         &CreateWindowExW_Original)) {
@@ -4893,10 +5261,11 @@ void Wh_ModAfterInit() {
         InvalidateFileLists();
     }
     // Açık Explorer penceresi varsa TAP hemen (XAML hazırsa) enjekte edilir;
-    // yoksa ilk pencere oluşunca CreateWindowExW kancası tetikler.
-    // Island yükseklik kancası ancak bir toolbar gizlenince ölçekler; o anda
-    // (SetCommandBarCollapsed) pencereler yeniden ölçülür.
+    // yoksa ilk pencere oluşunca CreateWindowExW kancası tetikler. Bu pencereler
+    // toolbar'lı yükseklikle kurulmuştu; toolbar gizlenince
+    // (SetCommandBarCollapsed) yeniden ölçülürler.
     if (ScanExplorerWindows() & 1) {
+        g_islandLayoutStale.store(true);
         RequestTapInjection();
     }
 }
@@ -4946,8 +5315,14 @@ void Wh_ModUninit() {
     // 2. XAML değişikliklerini sahibi olan UI thread'lerinde geri al.
     RestoreXaml();
     if (hadCommandBarHidden) {
-        // Island yükseklik kancası kalktı; Explorer yeniden ölçsün.
+        // Island yükseklik kancası kalktı; Explorer yeniden ölçsün. Cam bölgesi
+        // de normal yüksekliğe döner (yardımcı thread'ler artık başlatılmaz).
         NudgeExplorerLayouts();
+        GlassMap applied;
+        for (int i = 0; i < 6; i++) {
+            Sleep(kGlassRefreshMs);
+            EnumWindows(RefreshGlassProc, reinterpret_cast<LPARAM>(&applied));
+        }
     }
     // 3. Registry ile gizleme (ApplyHidden artık g_unloading yüzünden
     // yeniden gizlemez).
@@ -5006,6 +5381,12 @@ void Wh_ModUninit() {
 void Wh_ModSettingsChanged() {
     bool oldHideCommandBar = GetConfig()->settings.hideCommandBar;
     ReloadConfig();
+    if (GetConfig()->settings.hideCommandBar != oldHideCommandBar) {
+        // TAP zaten kuruluysa toolbar aşağıda hemen gizlenir; beklenti yalnızca
+        // enjeksiyon daha yapılmadıysa gerekir.
+        g_commandBarExpected.store(!oldHideCommandBar &&
+                                   g_tapState.load() != kTapInjected);
+    }
     ApplyHidden();
 
     // XAML: izlenen elemanlar yeni ayarlara getirilir; gizleme yeni açıldıysa

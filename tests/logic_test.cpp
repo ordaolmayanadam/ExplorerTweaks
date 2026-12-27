@@ -106,6 +106,54 @@ static void test_needs_view_fix() {
     CHECK(!NeedsViewFix(false, false, false)); // öğe yok
 }
 
+// Island yüksekliği: toolbar gizlenmesi beklenirken (XAML henüz kurulmadı) de
+// ölçeklenir; beklenti düşerse yalnızca toolbar gerçekten gizliyse.
+static void test_scale_island_height() {
+    CHECK(ShouldScaleIsland(true, false, true));    // ilk düzen, XAML bekleniyor
+    CHECK(ShouldScaleIsland(true, true, false));    // toolbar gizlendi
+    CHECK(ShouldScaleIsland(true, true, true));
+    CHECK(!ShouldScaleIsland(true, false, false));  // XAML başarısız: kırpma
+    CHECK(!ShouldScaleIsland(false, true, true));   // ayar kapalı
+    CHECK(!ShouldScaleIsland(false, false, true));
+}
+
+// Cam (DWM) bölgesinin üst kenar boşluğu: island'ın alt kenarı.
+static void test_glass_top() {
+    CHECK(GlassTop(RECT{13, 4, 2386, 174}, 1546) == 174);
+    CHECK(GlassTop(RECT{13, 4, 2386, 272}, 1546) == 272);
+    // Ön yüklenmiş gizli pencere: island bütün pencereyi kaplar, dokunulmaz.
+    CHECK(!GlassTop(RECT{13, 0, 2386, 1546}, 1546));
+    CHECK(!GlassTop(RECT{0, 0, 0, 0}, 1546));       // island henüz boş
+    CHECK(!GlassTop(RECT{13, -200, 2386, -30}, 1546));
+    CHECK(!GlassTop(RECT{13, 4, 2386, 174}, 0));
+}
+
+// Kabuk yenilemesinin eklediği fazladan This PC / Home.
+static void test_find_extra_items() {
+    using V = std::vector<int>;
+    const RootItem pc{L"This PC", false, true};
+    const RootItem copy{L"This PC", false, false};
+    const RootItem home{L"Home", false, false};
+    const RootItem other{L"Linux", false, false};
+    CHECK((FindExtraItems({pc, other}, L"This PC", L"Home", true) == V{}));
+    CHECK((FindExtraItems({pc, copy, other}, L"This PC", L"Home", true) == V{1}));
+    CHECK((FindExtraItems({copy, pc}, L"This PC", L"Home", true) == V{0}));
+    // Hiçbiri kullanımda değilse en az biri kalır.
+    CHECK((FindExtraItems({copy, copy}, L"This PC", L"Home", true) == V{1}));
+    CHECK((FindExtraItems({copy}, L"This PC", L"Home", true) == V{}));
+    // Beklenmeyen Home kaldırılır; gerçek, seçili ya da pinli olan kalır.
+    CHECK((FindExtraItems({pc, home}, L"This PC", L"Home", true) == V{1}));
+    CHECK((FindExtraItems({pc, home}, L"This PC", L"Home", false) == V{}));
+    const RootItem busyHome{L"Home", false, true};
+    CHECK((FindExtraItems({pc, busyHome}, L"This PC", L"Home", true) == V{}));
+    const RootItem pinnedPc{L"This PC", true, false};
+    const RootItem pinnedHome{L"Home", true, false};
+    CHECK((FindExtraItems({pc, pinnedPc, pinnedHome}, L"This PC", L"Home",
+                          true) == V{}));
+    // Ad çözülemediyse hiçbir şey silinmez.
+    CHECK((FindExtraItems({copy, copy, home}, L"", L"", true) == V{}));
+}
+
 static void test_unlisted_after_listed() {
     auto entries = SampleEntries();
     entries.push_back({L"Network", false});
@@ -664,6 +712,9 @@ int main() {
     test_default_pinned_mid_list();
     test_first_visible_after_sort();
     test_needs_view_fix();
+    test_scale_island_height();
+    test_glass_top();
+    test_find_extra_items();
     test_unlisted_after_listed();
     test_unresolved_rule_ignored();
     test_duplicate_and_empty_rules();
