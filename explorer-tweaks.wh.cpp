@@ -297,6 +297,44 @@ inline std::vector<int> ComputeOrder(
     return result;
 }
 
+// Fazladan öğe kararında kullanılan kök çocuğu.
+struct RootItem {
+    std::wstring name;  // orijinal ad
+    bool pinned = false;
+    bool busy = false;  // seçili ya da yüklenmiş çocukları var
+};
+
+// Kabuk yenilemesinden sonra Explorer, yeniden sıralanmış ağaca This PC'yi
+// ikinci kez ya da gizli Home'u ekleyebilir. Kaldırılacak öğelerin
+// indekslerini döner: This PC'nin fazla kopyaları (sondan başlayarak, en az
+// biri kalır) ve homeUnexpected ise Home. Pinli ya da kullanımdaki (busy)
+// öğelere dokunulmaz; boş ad hiçbir şeyle eşleşmez.
+inline std::vector<int> FindExtraItems(const std::vector<RootItem>& items,
+                                       std::wstring_view thisPcName,
+                                       std::wstring_view homeName,
+                                       bool homeUnexpected) {
+    auto is = [](const RootItem& item, std::wstring_view name) {
+        return !item.pinned && !name.empty() && NamesEqual(item.name, name);
+    };
+    int copies = 0;
+    for (const RootItem& item : items) {
+        copies += is(item, thisPcName);
+    }
+    std::vector<int> extra;
+    for (int i = static_cast<int>(items.size()) - 1; i >= 0; i--) {
+        if (items[i].busy) {
+            continue;
+        }
+        if (copies > 1 && is(items[i], thisPcName)) {
+            copies--;
+            extra.push_back(i);
+        } else if (homeUnexpected && is(items[i], homeName)) {
+            extra.push_back(i);
+        }
+    }
+    return extra;
+}
+
 // Ağacın ilk görünür öğesi (TVGN_FIRSTVISIBLE): yok, gizli kök, kökün bir
 // çocuğu (index: o çocuğun sıralamadan önceki indeksi) ya da daha derin bir öğe.
 enum class TopItemKind { None, Root, RootChild, Other };
@@ -921,6 +959,9 @@ struct Config {
     // effectiveMatch[i]: navItems[i]'nin eşleşme metni. CLSID kuralları için
     // çözülen görünen ad; çözülemezse boş.
     std::vector<std::wstring> effectiveMatch;
+    // This PC ve Home'un görünen adları (bkz. RemoveExtraItems).
+    std::wstring thisPcName;
+    std::wstring homeName;
 };
 
 std::mutex g_configMutex;
@@ -975,6 +1016,9 @@ Settings LoadSettings() {
 
 // "shell:::{CLSID}" öğesinin o anki görünen adı. COM başlatılmış bir thread'de
 // çağrılmalıdır. Hata olursa boş döner.
+constexpr wchar_t kThisPcClsid[] = L"{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+constexpr wchar_t kHomeClsid[] = L"{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
+
 std::wstring ResolveClsidDisplayName(std::wstring_view clsid) {
     std::wstring path = L"shell:::";
     path.append(clsid);
@@ -1046,6 +1090,8 @@ void ReloadConfig() {
     auto config = std::make_shared<Config>();
     config->settings = LoadSettings();
     config->effectiveMatch = ResolveRules(config->settings);
+    config->thisPcName = ResolveClsidDisplayName(kThisPcClsid);
+    config->homeName = ResolveClsidDisplayName(kHomeClsid);
 
     std::shared_ptr<const Config> old;
     {
@@ -1575,6 +1621,10 @@ constexpr UINT kResortDelayMs = 50;
 // zamanlayıcı kimlikleriyle çakışmasın diye ASCII "ETV3" seçildi.
 constexpr UINT_PTR kViewFixTimerId = 0x45545633;
 constexpr UINT kViewFixDelayMs = 150;
+// Ağaç dolmaya başladıktan sonra bu süre içinde görülen Home gerçek sayılır.
+constexpr unsigned long long kTreeSetupMs = 2000;
+// Yeniden çizimi kapalı ağaçta RemoveExtraItems en çok bu kadar ertelenir.
+constexpr int kMaxExtraRetries = 20;
 
 // Ağaca gönderilir (PostMessage): adları yeniden uygula ve yeniden sırala.
 // Wh_ModInit'te kaydedilir.
@@ -1605,6 +1655,13 @@ struct TreeState {
     // önce Windows'un sırasıyla çizilip sonra zıplar. Bkz. FlushBeforePaint.
     bool resortPending = false;
     bool viewFixPending = false;
+    // RemoveExtraItems: ağacın ilk dolu görüldüğü an (0: henüz değil) ve
+    // Home'un kurulum sırasında var olup olmadığı (varsa gerçektir, kalır).
+    unsigned long long filledAt = 0;
+    bool homeExpected = false;
+    int extraRetries = 0;
+    // Ayraç boşluğunu kapattığımız öğe (UpdateFirstDivider); yoksa nullptr.
+    HTREEITEM clearedDivider = nullptr;
     // FixTreeView'in bu ağaç için uygulandığı günlüğe yazıldı mı (bir kez).
     bool viewFixLogged = false;
 };
@@ -1788,7 +1845,7 @@ void FixTreeView(HWND tree) {
 // tutulur: callback metinli öğelerde TVM_GETITEMW ebeveyne TVN_GETDISPINFOW
 // gönderir ve ebeveynin buna tepkisi (ör. TVM_SETITEMW) zamanlayıcıyı yeniden
 // kurup sonsuz bir döngü başlatmamalıdır.
-void ResortTree(HWND tree) {
+void SortRootChildren(HWND tree) {
     SortingGuard guard;
 
     TreeState* state = GetTreeState(tree);
@@ -1915,6 +1972,130 @@ void ResortTree(HWND tree) {
         state->viewFixPending = true;
         SetTimer(tree, kViewFixTimerId, kViewFixDelayMs, nullptr);
     }
+}
+
+// Kabuk yenilemesinin eklediği fazladan öğeleri kaldırır (FindExtraItems).
+// Yalnızca zamanlayıcıdan, ağaç durulunca çağrılır: CNscTree eklediği öğenin
+// tutamacını hâlâ kullanıyor olabileceği için ekleme ya da boyama sırasında
+// silinmez; yeniden çizim kapalıysa (toplu işlem) ertelenir.
+void RemoveExtraItems(HWND tree) {
+    TreeState* state = GetTreeState(tree);
+    HTREEITEM root = GetRootItem(tree);
+    if (!state || !root || g_unloading.load()) {
+        return;
+    }
+    if (!(GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE)) {
+        if (state->extraRetries < kMaxExtraRetries) {
+            state->extraRetries++;
+            ArmResort(tree);
+        }
+        return;
+    }
+    state->extraRetries = 0;
+
+    auto config = GetConfig();
+    HTREEITEM caret = TreeView_GetSelection(tree);
+    std::vector<RootItem> items;
+    std::vector<HTREEITEM> handles;
+    {
+        SortingGuard guard;
+        for (HTREEITEM item = TreeView_GetChild(tree, root); item;
+             item = TreeView_GetNextSibling(tree, item)) {
+            wchar_t text[MAX_PATH] = L"";
+            TVITEMW tvi{};
+            tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_STATE;
+            tvi.hItem = item;
+            tvi.stateMask = TVIS_STATEIMAGEMASK;
+            tvi.pszText = text;
+            tvi.cchTextMax = ARRAYSIZE(text);
+            if (!SendMessageW(tree, TVM_GETITEMW, 0,
+                              reinterpret_cast<LPARAM>(&tvi))) {
+                return;
+            }
+            RootItem entry;
+            entry.name = OriginalName(state, item, TextOf(tvi.pszText));
+            entry.pinned = ((tvi.state & TVIS_STATEIMAGEMASK) >> 12) == 1;
+            entry.busy = item == caret || TreeView_GetChild(tree, item);
+            items.push_back(std::move(entry));
+            handles.push_back(item);
+        }
+    }
+    if (items.empty()) {
+        return;
+    }
+
+    unsigned long long now = GetTickCount64();
+    if (!state->filledAt) {
+        state->filledAt = now;
+    }
+    if (now - state->filledAt < kTreeSetupMs && !config->homeName.empty()) {
+        for (const RootItem& item : items) {
+            if (!item.pinned && NamesEqual(item.name, config->homeName)) {
+                state->homeExpected = true;
+            }
+        }
+    }
+
+    for (int i : FindExtraItems(items, config->thisPcName, config->homeName,
+                                !state->homeExpected)) {
+        Wh_Log(L"RemoveExtraItems: removing \"%s\"", items[i].name.c_str());
+        TreeView_DeleteItem(tree, handles[i]);
+    }
+}
+
+int GetItemIntegral(HWND tree, HTREEITEM item) {
+    TVITEMEXW tvi{};
+    tvi.mask = TVIF_HANDLE | TVIF_INTEGRAL;
+    tvi.hItem = item;
+    return SendMessageW(tree, TVM_GETITEMW, 0, reinterpret_cast<LPARAM>(&tvi))
+               ? tvi.iIntegral
+               : 0;
+}
+
+void SetItemIntegral(HWND tree, HTREEITEM item, int integral) {
+    TVITEMEXW tvi{};
+    tvi.mask = TVIF_HANDLE | TVIF_INTEGRAL;
+    tvi.hItem = item;
+    tvi.iIntegral = integral;
+    SendMessageW(tree, TVM_SETITEMW, 0, reinterpret_cast<LPARAM>(&tvi));
+}
+
+// Explorer grup ayracını öğenin yüksekliğini ikiye katlayıp (iIntegral = 2)
+// üstüne çizerek yapar. Sıralamayla en üste gelen öğede ayraç anlamsızdır:
+// boşluk burada kapatılır, çizgi CNscTree_DrawDivider_Hook'ta atlanır. Öğe
+// artık ilk değilse ya da restore verilirse boşluk geri açılır.
+void UpdateFirstDivider(HWND tree, bool restore = false) {
+    TreeState* state = GetTreeState(tree);
+    HTREEITEM root = GetRootItem(tree);
+    if (!state || !root) {
+        return;
+    }
+    SortingGuard guard;
+    // state->reordered'a bakılmaz: mod yeniden yüklendiğinde ağaç zaten sıralı
+    // ama ayraç önceki yüklemeden kalmış olabilir.
+    HTREEITEM first = restore || g_unloading.load()
+                          ? nullptr
+                          : TreeView_GetChild(tree, root);
+    bool changed = false;
+    if (state->clearedDivider && state->clearedDivider != first) {
+        SetItemIntegral(tree, state->clearedDivider, 2);
+        state->clearedDivider = nullptr;
+        changed = true;
+    }
+    if (first && GetItemIntegral(tree, first) == 2) {
+        SetItemIntegral(tree, first, 1);
+        state->clearedDivider = first;
+        changed = true;
+    }
+    if (changed && !g_unloading.load()) {
+        state->viewFixPending = true;
+        SetTimer(tree, kViewFixTimerId, kViewFixDelayMs, nullptr);
+    }
+}
+
+void ResortTree(HWND tree) {
+    SortRootChildren(tree);
+    UpdateFirstDivider(tree);
 }
 
 // Bekleyen sıralamayı ve görünüm onarımını WM_PAINT işlenmeden hemen önce
@@ -2066,8 +2247,12 @@ LRESULT OnDeleteItem(HWND tree, TreeState* state, WPARAM wParam,
     if (result && state) {
         if (all) {
             state->originalNames.clear();
+            state->clearedDivider = nullptr;
         } else {
             state->originalNames.erase(item);
+            if (state->clearedDivider == item) {
+                state->clearedDivider = nullptr;
+            }
         }
     }
     if (rootChild && result && !g_sorting) {
@@ -2083,7 +2268,13 @@ LRESULT OnSetItem(HWND tree, TreeState* state, WPARAM wParam, LPARAM lParam) {
     bool pinChange =
         (tvi->mask & TVIF_STATE) && (tvi->stateMask & TVIS_STATEIMAGEMASK);
     bool textChange = (tvi->mask & TVIF_TEXT) != 0;
-    bool rootChild = (pinChange || textChange) && IsRootChild(tree, tvi->hItem);
+    // Explorer ayracı yeniden kurarsa UpdateFirstDivider tekrar bakmalıdır.
+    bool dividerChange = (tvi->mask & TVIF_INTEGRAL) && !g_sorting;
+    if (dividerChange && state && state->clearedDivider == tvi->hItem) {
+        state->clearedDivider = nullptr;
+    }
+    bool rootChild = (pinChange || textChange || dividerChange) &&
+                     IsRootChild(tree, tvi->hItem);
     bool rename = rootChild && textChange && state;
 
     // Metin bizim gösterdiğimiz yeni adsa olduğu gibi iletilir; yeni bir
@@ -2212,6 +2403,8 @@ void RetryClsidResolution(HWND tree) {
     auto config = std::make_shared<Config>();
     config->settings = base->settings;
     config->effectiveMatch = std::move(match);
+    config->thisPcName = base->thisPcName;
+    config->homeName = base->homeName;
     std::shared_ptr<const Config> old;
     {
         std::lock_guard<std::mutex> lock(g_configMutex);
@@ -2313,6 +2506,9 @@ void DetachTree(HWND tree, bool windowDestroyed = false) {
     KillTimer(tree, kRetryTimerId);
     KillTimer(tree, kViewFixTimerId);
     TreeState* state = GetTreeState(tree);
+    if (state && !windowDestroyed) {
+        UpdateFirstDivider(tree, true);
+    }
     if (state && state->savedStateList && !windowDestroyed) {
         OwnStateListCall own;
         if (!TreeView_GetImageList(tree, TVSIL_STATE)) {
@@ -2389,6 +2585,7 @@ LRESULT CALLBACK TreeSubclassProc(HWND hwnd,
                 // Yeni çözülürse Config yayınlanır ve tüm ağaçlara (bu ağaç
                 // dahil) yeniden uygulama mesajı bırakılır.
                 RetryClsidResolution(hwnd);
+                RemoveExtraItems(hwnd);
                 ResortTree(hwnd);
                 return 0;
             }
@@ -4138,6 +4335,15 @@ using CNscTree_DrawDivider_t = void (*)(void*, HDC, HTREEITEM);
 CNscTree_DrawDivider_t CNscTree_DrawDivider_Original;
 
 void CNscTree_DrawDivider_Hook(void* pThis, HDC hdc, HTREEITEM item) {
+    // En üstteki öğenin ayracı çizilmez (bkz. UpdateFirstDivider).
+    if (t_paintingTree && item && !g_unloading.load()) {
+        TreeState* state = GetTreeState(t_paintingTree);
+        HTREEITEM root = GetRootItem(t_paintingTree);
+        if (state && root &&
+            TreeView_GetChild(t_paintingTree, root) == item) {
+            return;
+        }
+    }
     DividerScope scope;
     CNscTree_DrawDivider_Original(pThis, hdc, item);
 }

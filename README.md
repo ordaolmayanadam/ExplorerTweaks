@@ -108,6 +108,7 @@ Mod Windhawk'a yüklendikten sonra, açık bir Explorer penceresini dışarıdan
 | `tests/verify-hidden.ps1` | Gizlenen öğenin `System.IsPinnedToNameSpaceTree` kayıt defteri değeri (`-Clsid`, `-Expect`) |
 | `tests/verify-xaml.ps1` | Tab satırı ve toolbar'ın gizlendiği, başlık çubuğunun adres satırıyla çakışmadığı (`-Check All\|Tabs\|CommandBar`) |
 | `tests/verify-open.ps1` | Yeni açılan pencerelerin baştan doğru yükseklikte kurulduğu ve üst şeritteki yazıların silik çizilmediği; kendi test pencerelerini açıp kapatır (`-Trials`, `-Folder`) |
+| `tests/verify-refresh.ps1` | Kabuk yenilemelerinden sonra sol menüde fazladan öğe (ikinci This PC, gizli Home) kalmadığı; kendi test penceresini açıp kapatır (`-Folder`, `-SettleMs`) |
 
 Örnek:
 

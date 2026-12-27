@@ -128,6 +128,32 @@ static void test_glass_top() {
     CHECK(!GlassTop(RECT{13, 4, 2386, 174}, 0));
 }
 
+// Kabuk yenilemesinin eklediği fazladan This PC / Home.
+static void test_find_extra_items() {
+    using V = std::vector<int>;
+    const RootItem pc{L"This PC", false, true};
+    const RootItem copy{L"This PC", false, false};
+    const RootItem home{L"Home", false, false};
+    const RootItem other{L"Linux", false, false};
+    CHECK((FindExtraItems({pc, other}, L"This PC", L"Home", true) == V{}));
+    CHECK((FindExtraItems({pc, copy, other}, L"This PC", L"Home", true) == V{1}));
+    CHECK((FindExtraItems({copy, pc}, L"This PC", L"Home", true) == V{0}));
+    // Hiçbiri kullanımda değilse en az biri kalır.
+    CHECK((FindExtraItems({copy, copy}, L"This PC", L"Home", true) == V{1}));
+    CHECK((FindExtraItems({copy}, L"This PC", L"Home", true) == V{}));
+    // Beklenmeyen Home kaldırılır; gerçek, seçili ya da pinli olan kalır.
+    CHECK((FindExtraItems({pc, home}, L"This PC", L"Home", true) == V{1}));
+    CHECK((FindExtraItems({pc, home}, L"This PC", L"Home", false) == V{}));
+    const RootItem busyHome{L"Home", false, true};
+    CHECK((FindExtraItems({pc, busyHome}, L"This PC", L"Home", true) == V{}));
+    const RootItem pinnedPc{L"This PC", true, false};
+    const RootItem pinnedHome{L"Home", true, false};
+    CHECK((FindExtraItems({pc, pinnedPc, pinnedHome}, L"This PC", L"Home",
+                          true) == V{}));
+    // Ad çözülemediyse hiçbir şey silinmez.
+    CHECK((FindExtraItems({copy, copy, home}, L"", L"", true) == V{}));
+}
+
 static void test_unlisted_after_listed() {
     auto entries = SampleEntries();
     entries.push_back({L"Network", false});
@@ -688,6 +714,7 @@ int main() {
     test_needs_view_fix();
     test_scale_island_height();
     test_glass_top();
+    test_find_extra_items();
     test_unlisted_after_listed();
     test_unresolved_rule_ignored();
     test_duplicate_and_empty_rules();
